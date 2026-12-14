@@ -1,0 +1,1610 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Lampshade</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,800&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #140d12; }
+  canvas {
+    display: block; width: 100%; height: 100%;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; outline: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" tabindex="0" aria-label="Lampshade: move the lamp to move the shadows"></canvas>
+<script>
+"use strict";
+// LAMPSHADE
+// A shadow puppet named Smudge has escaped the show and runs along the theatre wall.
+// He can only stand on shadows. You don't control him: you control the lamp.
+// Moving the lamp slides every shadow at once; shadows of things hanging far from the wall
+// (pale and blurry) slide much further than shadows of things close to it (dark and crisp).
+(() => {
+  // ===================================================================================
+  // Setup and small helpers
+  // ===================================================================================
+  const canvas = document.getElementById("game");
+  const ctx = canvas.getContext("2d");
+  const params = new URLSearchParams(location.search);
+  const THUMB = params.has("thumb");          // staged title frame used for the thumbnail
+  const AUTOPILOT = params.has("autopilot");  // a lamp-moving bot, used for playtesting
+  const FONT = "Fraunces, Georgia, 'Times New Roman', serif";
+  const TAU = Math.PI * 2;
+
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const damp = (a, b, rate, dt) => lerp(a, b, 1 - Math.exp(-rate * dt));
+
+  // Seeded random numbers for the level layout (so the thumbnail is reproducible).
+  let seedState = 1;
+  function reseed(s) { seedState = (s >>> 0) || 1; }
+  function rng() { // mulberry32
+    seedState = (seedState + 0x6D2B79F5) >>> 0;
+    let t = seedState;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+  const rand = (a, b) => a + (b - a) * rng();
+  const pick = arr => arr[Math.floor(rng() * arr.length)];
+  // Cosmetic randomness (particles, music) doesn't touch the layout seed.
+  const frand = (a, b) => a + (b - a) * Math.random();
+
+  const hex = h => { const n = parseInt(h.slice(1), 16); return [(n >> 16) & 255, (n >> 8) & 255, n & 255]; };
+  const mixRGB = (a, b, t) => [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+  const rgba = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+
+  const store = {
+    get(k, d) {
+      try { const v = localStorage.getItem("lampshade." + k); return v === null ? d : JSON.parse(v); }
+      catch (e) { return d; }
+    },
+    set(k, v) {
+      try { localStorage.setItem("lampshade." + k, JSON.stringify(v)); } catch (e) { /* storage blocked: fine */ }
+    },
+  };
+
+  // ===================================================================================
+  // World rules
+  // ===================================================================================
+  const K = 3.4;        // how far a shadow at depth 1 slides when the lamp is pushed to the edge
+  const G = 28;         // gravity (world units / s²)
+  const JUMP = 10.5;    // Smudge's jump speed
+  const FLOOR = 10;     // world y of the footlights: touch them and Smudge melts
+  const VIEW_H = 11.2;  // this much wall always fits on screen vertically
+  const START_X = 0;
+
+  // The show has four acts; after that it loops as faster encores.
+  const ACTS = [
+    { title: "Act I", name: "The Attic", wall: "#f0dcb6", edge: "#4a2e2a", glow: "#fff6de", shade: "#2b1a27", accent: "#d9622b",
+      shapes: ["books", "table", "ladder", "trunk", "bookcase", "clock", "teapot"], deco: "window", birds: false,
+      bpm: 84, root: 60, scale: [0, 2, 4, 7, 9], motif: "diamond" },
+    { title: "Act II", name: "The Garden", wall: "#e2e6b6", edge: "#2c412e", glow: "#fbffe6", shade: "#1c291d", accent: "#c8405f",
+      shapes: ["bench", "gate", "planter", "barrow", "log", "hedge"], deco: "branch", birds: true,
+      bpm: 92, root: 67, scale: [0, 2, 4, 6, 7, 9, 11], motif: "leaf" },
+    { title: "Act III", name: "The Harbour", wall: "#f1d5bb", edge: "#283850", glow: "#fff1e2", shade: "#17212e", accent: "#1f8a7e",
+      shapes: ["boat", "crates", "pier", "fish", "barrel"], deco: "lighthouse", birds: true,
+      bpm: 98, root: 62, scale: [0, 2, 3, 5, 7, 9, 10], motif: "wave" },
+    { title: "Act IV", name: "The Night Sky", wall: "#cdd0f0", edge: "#1b1e48", glow: "#f6f5ff", shade: "#141538", accent: "#b9780e",
+      shapes: ["cloud", "halfmoon", "plane", "swing", "lantern"], deco: "moon", birds: true,
+      bpm: 104, root: 63, scale: [0, 2, 4, 7, 9], motif: "star" },
+  ];
+  for (const a of ACTS) for (const k of ["wall", "edge", "glow", "shade", "accent"]) a[k + "RGB"] = hex(a[k]);
+  const actOf = i => ACTS[i % ACTS.length];
+  const actStart = i => (i < 4 ? [0, 200, 440, 700][i] : 980 + (i - 4) * 270);
+  function actIndexAt(x) { let i = 0; while (actStart(i + 1) <= x) i++; return i; }
+  const ROMAN = ["I", "II", "III", "IV"];
+  const actTitle = i => (i < 4 ? "Act " + ROMAN[i] : "Encore " + Math.floor(i / 4));
+
+  // Smudge runs a little faster as the show goes on.
+  function speedAt(x) {
+    const d = Math.max(0, x);
+    return 3.0 + 2.2 * (1 - Math.exp(-d / 650)) + Math.min(1.2, Math.max(0, d - 980) / 1400);
+  }
+  const difficultyAt = x => clamp(x / 900, 0, 1);
+
+  // ===================================================================================
+  // Silhouettes. Each draws a path in local units: x from 0 to w, the walkable top at y = 0.
+  // Clockwise pieces add shadow; counter-clockwise pieces cut holes the light shines through.
+  // ===================================================================================
+  function box(c, x, y, w, h) { c.moveTo(x, y); c.lineTo(x + w, y); c.lineTo(x + w, y + h); c.lineTo(x, y + h); c.closePath(); }
+  function hole(c, x, y, w, h) { c.moveTo(x, y); c.lineTo(x, y + h); c.lineTo(x + w, y + h); c.lineTo(x + w, y); c.closePath(); }
+  function disc(c, x, y, r) { c.moveTo(x + r, y); c.arc(x, y, r, 0, TAU, false); c.closePath(); }
+  function holeDisc(c, x, y, r) { c.moveTo(x + r, y); c.arc(x, y, r, 0, TAU, true); c.closePath(); }
+  function rbox(c, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    c.moveTo(x + r, y); c.lineTo(x + w - r, y); c.arcTo(x + w, y, x + w, y + r, r);
+    c.lineTo(x + w, y + h - r); c.arcTo(x + w, y + h, x + w - r, y + h, r);
+    c.lineTo(x + r, y + h); c.arcTo(x, y + h, x, y + h - r, r);
+    c.lineTo(x, y + r); c.arcTo(x, y, x + r, y, r); c.closePath();
+  }
+  function holeRbox(c, x, y, w, h, r) {
+    r = Math.min(r, w / 2, h / 2);
+    c.moveTo(x + r, y); c.arcTo(x, y, x, y + r, r); c.lineTo(x, y + h - r);
+    c.arcTo(x, y + h, x + r, y + h, r); c.lineTo(x + w - r, y + h);
+    c.arcTo(x + w, y + h, x + w, y + h - r, r); c.lineTo(x + w, y + r);
+    c.arcTo(x + w, y, x + w - r, y, r); c.closePath();
+  }
+
+  const SHAPES = {
+    // ---- start of every show
+    shelf: { w: [6, 30], h: 0.7, draw(c, w) {
+      box(c, 0, 0, w, 0.16);
+      for (let x = 0.6; x < w - 0.3; x += 2.4) {
+        c.moveTo(x, 0.16); c.lineTo(x + 0.12, 0.16); c.lineTo(x + 0.12, 0.62); c.lineTo(x + 0.5, 0.16); c.lineTo(x + 0.62, 0.16);
+        c.lineTo(x + 0.12, 0.74); c.lineTo(x, 0.74); c.closePath();
+      }
+    } },
+
+    // ---- Act I: the attic
+    books: { w: [1.6, 2.8], h: 0.95, detail: () => ({ a: rand(0.03, 0.14), b: rand(0.75, 0.92) }), draw(c, w, h, o) {
+      const d = o.detail;
+      box(c, 0, 0, w, 0.3); hole(c, w * 0.12, 0.1, w * 0.05, 0.1); hole(c, w * 0.83, 0.1, w * 0.05, 0.1);
+      box(c, w * d.a, 0.3, w * d.b - w * d.a + 0.06, 0.33);
+      box(c, w * 0.02, 0.63, w * 0.95, 0.32); hole(c, w * 0.5, 0.72, w * 0.3, 0.05);
+    } },
+    table: { w: [1.8, 3.2], h: 1.3, draw(c, w) {
+      box(c, -0.05, 0, w + 0.1, 0.16);
+      box(c, 0.12, 0.16, 0.11, 1.14); box(c, w - 0.23, 0.16, 0.11, 1.14);
+      box(c, 0.23, 0.8, w - 0.46, 0.07);
+      box(c, 0.23, 0.16, w - 0.46, 0.18); hole(c, w * 0.45, 0.22, w * 0.1, 0.05);
+    } },
+    ladder: { w: [2, 3.6], h: 0.74, draw(c, w) {
+      box(c, 0, 0, w, 0.12); box(c, 0, 0.62, w, 0.12);
+      for (let x = 0.15; x < w - 0.1; x += 0.45) box(c, x, 0.12, 0.09, 0.5);
+    } },
+    trunk: { w: [1.6, 2.6], h: 1.05, draw(c, w) {
+      rbox(c, 0, 0, w, 0.95, 0.12);
+      hole(c, 0.08, 0.3, w - 0.16, 0.045);
+      hole(c, w * 0.22, 0.38, 0.06, 0.5); hole(c, w * 0.78 - 0.06, 0.38, 0.06, 0.5);
+      holeDisc(c, w / 2, 0.52, 0.07); hole(c, w / 2 - 0.025, 0.59, 0.05, 0.12);
+      box(c, 0.12, 0.95, 0.18, 0.1); box(c, w - 0.3, 0.95, 0.18, 0.1);
+    } },
+    bookcase: { w: [1.6, 2.4], h: 2.3, detail: w => {
+      const rows = [];
+      for (let r = 0; r < 3; r++) {
+        const books = [];
+        let x = 0.14;
+        while (x < w - 0.3) { const bw = rand(0.08, 0.17); const bh = rand(0.3, 0.52); if (rng() > 0.15) books.push([x, bh, bw]); x += bw + rand(0, 0.05); }
+        rows.push(books);
+      }
+      return { rows };
+    }, draw(c, w, h, o) {
+      box(c, 0, 0, w, 2.3);
+      for (let r = 0; r < 3; r++) {
+        const y0 = 0.14 + r * 0.72, y1 = y0 + 0.6;
+        hole(c, 0.1, y0, w - 0.2, 0.6);
+        for (const [x, bh, bw] of o.detail.rows[r]) if (x + bw < w - 0.12) box(c, x, y1 - bh, bw, bh);
+      }
+    } },
+    clock: { w: [1.1, 1.4], h: 2.9, draw(c, w, h, o, t) {
+      box(c, 0, 0, w, 0.24);
+      box(c, w * 0.12, 0.24, w * 0.76, 2.42);
+      box(c, -0.05, 2.66, w + 0.1, 0.22);
+      holeDisc(c, w / 2, 0.72, w * 0.27);
+      const a1 = t * 0.6 + o.seed, a2 = t * 0.05 + o.seed;
+      c.moveTo(w / 2, 0.72); c.lineTo(w / 2 + Math.cos(a1) * w * 0.22, 0.72 + Math.sin(a1) * w * 0.22);
+      c.lineTo(w / 2 + Math.cos(a1 + 0.2) * 0.02, 0.72 + Math.sin(a1 + 0.2) * 0.02); c.closePath();
+      box(c, w / 2 - 0.03, 0.69, Math.max(0.06, Math.cos(a2) * 0.18), 0.05);
+      hole(c, w / 2 - 0.2, 1.25, 0.4, 1.2);
+      const sw = Math.sin(t * 3 + o.seed) * 0.12;
+      c.moveTo(w / 2 - 0.015, 1.25); c.lineTo(w / 2 + 0.015, 1.25); c.lineTo(w / 2 + sw + 0.015, 2.1); c.lineTo(w / 2 + sw - 0.015, 2.1); c.closePath();
+      disc(c, w / 2 + sw, 2.16, 0.1);
+    } },
+    teapot: { w: [1.4, 2.0], h: 1.15, draw(c, w) {
+      c.moveTo(0.1 * w, 0); c.lineTo(0.9 * w, 0);
+      c.bezierCurveTo(1.08 * w, 0.2, 1.06 * w, 0.95, 0.72 * w, 1.05);
+      c.lineTo(0.28 * w, 1.05);
+      c.bezierCurveTo(-0.06 * w, 0.95, -0.08 * w, 0.2, 0.1 * w, 0); c.closePath();
+      c.moveTo(0.95 * w, 0.45); c.quadraticCurveTo(w + 0.25, 0.4, w + 0.5, 0.06); c.lineTo(w + 0.6, 0.12);
+      c.quadraticCurveTo(w + 0.35, 0.65, 0.9 * w, 0.8); c.closePath();
+      disc(c, 0.02 * w, 0.48, 0.34); holeDisc(c, 0.02 * w - 0.06, 0.48, 0.2);
+      hole(c, 0.15 * w, 0.16, 0.7 * w, 0.04);
+    } },
+
+    // ---- Act II: the garden
+    bench: { w: [2, 3.4], h: 0.95, draw(c, w) {
+      box(c, 0, 0, w, 0.12); box(c, 0.05, 0.17, w - 0.1, 0.1);
+      box(c, 0.2, 0.27, 0.1, 0.68); box(c, w - 0.3, 0.27, 0.1, 0.68);
+      box(c, 0.3, 0.6, w - 0.6, 0.06);
+    } },
+    gate: { w: [1.8, 3.2], h: 1.2, draw(c, w) {
+      box(c, 0, 0, w, 0.12); box(c, 0, 0.9, w, 0.1);
+      for (let x = 0.06; x < w - 0.1; x += 0.3) {
+        c.moveTo(x, 0.12); c.lineTo(x + 0.12, 0.12); c.lineTo(x + 0.12, 1.1); c.lineTo(x + 0.06, 1.2); c.lineTo(x, 1.1); c.closePath();
+      }
+    } },
+    planter: { w: [1.6, 2.6], h: 0.95, draw(c, w, h, o, t) {
+      box(c, -0.06, 0, w + 0.12, 0.16);
+      c.moveTo(0.05, 0.16); c.lineTo(w - 0.05, 0.16); c.lineTo(w - 0.22, 0.85); c.lineTo(0.22, 0.85); c.closePath();
+      for (let x = 0.2; x < w - 0.1; x += 0.35) { // grass tufts
+        c.moveTo(x - 0.06, 0.02); c.lineTo(x - 0.02, -0.16); c.lineTo(x + 0.02, 0.02); c.closePath();
+      }
+      for (let i = 0; i < 3; i++) { // trailing ivy
+        const sx = i === 0 ? 0.08 : i === 1 ? w - 0.1 : w * 0.5;
+        const sway = Math.sin(t * 1.3 + i + o.seed) * 0.04;
+        for (let k = 0; k < 3; k++) disc(c, sx + sway * k, 0.32 + k * 0.22, 0.07);
+      }
+    } },
+    barrow: { w: [1.8, 2.6], h: 1.0, draw(c, w) {
+      c.moveTo(0, 0); c.lineTo(w * 0.78, 0); c.lineTo(w * 0.66, 0.55); c.lineTo(w * 0.12, 0.55); c.closePath();
+      disc(c, w * 0.72, 0.72, 0.28); holeDisc(c, w * 0.72, 0.72, 0.18); disc(c, w * 0.72, 0.72, 0.06);
+      c.moveTo(w * 0.78, 0); c.lineTo(w, 0.04); c.lineTo(w, 0.1); c.lineTo(w * 0.76, 0.1); c.closePath();
+      box(c, w * 0.18, 0.55, 0.08, 0.42);
+    } },
+    log: { w: [1.8, 3.2], h: 0.62, draw(c, w, h, o) {
+      rbox(c, 0, 0, w, 0.62, 0.22);
+      holeDisc(c, w * 0.3, 0.32, 0.06); holeDisc(c, w * 0.7, 0.28, 0.045);
+      c.moveTo(w * 0.55, 0.5); c.lineTo(w * 0.62, 0.5); c.lineTo(w * 0.7, 0.9); c.lineTo(w * 0.66, 0.92); c.closePath();
+      disc(c, w * 0.7, 0.94, 0.08 + (o.seed % 1) * 0.03);
+    } },
+    hedge: { w: [2, 3.4], h: 0.9, draw(c, w) {
+      box(c, 0, 0, w, 0.45);
+      for (let x = 0.2; x < w; x += 0.4) disc(c, x, 0.5, 0.24);
+      disc(c, 0.05, 0.25, 0.2); disc(c, w - 0.05, 0.25, 0.2);
+      box(c, w / 2 - 0.08, 0.6, 0.16, 0.3);
+    } },
+
+    // ---- Act III: the harbour
+    boat: { w: [2.4, 3.6], h: 0.85, draw(c, w, h, o, t) {
+      c.moveTo(-0.15, 0); c.lineTo(w + 0.15, 0);
+      c.quadraticCurveTo(w * 0.95, 0.75, w * 0.75, 0.82); c.lineTo(w * 0.22, 0.82);
+      c.quadraticCurveTo(w * 0.04, 0.72, -0.15, 0); c.closePath();
+      holeDisc(c, w * 0.3, 0.35, 0.08); holeDisc(c, w * 0.5, 0.35, 0.08); holeDisc(c, w * 0.7, 0.35, 0.08);
+      box(c, w * 0.5 - 0.03, -1.5, 0.06, 1.5);
+      const f = Math.sin(t * 4 + o.seed) * 0.08;
+      c.moveTo(w * 0.5 + 0.03, -1.5); c.lineTo(w * 0.5 + 0.55, -1.38 + f); c.lineTo(w * 0.5 + 0.03, -1.22); c.closePath();
+    } },
+    crates: { w: [1.8, 2.8], h: 1.0, draw(c, w) {
+      const half = w / 2 - 0.02;
+      for (const x0 of [0, w / 2 + 0.02]) {
+        box(c, x0, 0, half, 1.0); hole(c, x0 + 0.1, 0.1, half - 0.2, 0.8);
+        c.moveTo(x0 + 0.1, 0.8); c.lineTo(x0 + half - 0.22, 0.1); c.lineTo(x0 + half - 0.1, 0.1); c.lineTo(x0 + half - 0.1, 0.18);
+        c.lineTo(x0 + 0.22, 0.9); c.lineTo(x0 + 0.1, 0.9); c.closePath();
+      }
+    } },
+    pier: { w: [2.4, 3.8], h: 2.6, draw(c, w) {
+      box(c, 0, 0, w, 0.18);
+      for (let x = 0.15; x < w - 0.1; x += 0.9) {
+        box(c, x, 0.18, 0.15, 2.4);
+        if (x + 0.9 < w - 0.1) { c.moveTo(x + 0.15, 0.3); c.lineTo(x + 0.9, 1.3); c.lineTo(x + 0.9, 1.42); c.lineTo(x + 0.15, 0.42); c.closePath(); }
+      }
+    } },
+    fish: { w: [2, 3], h: 1.1, draw(c, w, h, o, t) {
+      const tail = Math.sin(t * 5 + o.seed) * 0.1;
+      c.moveTo(w * 0.15, 0); c.lineTo(w * 0.7, 0);
+      c.quadraticCurveTo(w * 1.02, 0.08, w, 0.45);
+      c.quadraticCurveTo(w * 0.9, 0.88, w * 0.45, 0.9);
+      c.quadraticCurveTo(w * 0.15, 0.85, w * 0.1, 0.5);
+      c.lineTo(-0.35, 0.05 + tail); c.lineTo(-0.25, 0.45 + tail); c.lineTo(-0.35, 0.95 + tail); c.lineTo(w * 0.1, 0.5);
+      c.quadraticCurveTo(w * 0.05, 0.15, w * 0.15, 0); c.closePath();
+      holeDisc(c, w * 0.8, 0.3, 0.07);
+      c.moveTo(w * 0.74, 0.15); c.lineTo(w * 0.72, 0.15); c.quadraticCurveTo(w * 0.64, 0.45, w * 0.7, 0.78); c.lineTo(w * 0.72, 0.78);
+      c.quadraticCurveTo(w * 0.66, 0.45, w * 0.74, 0.15); c.closePath(); // gill slit (a hole)
+      c.moveTo(w * 0.4, 0.88); c.lineTo(w * 0.55, 0.88); c.lineTo(w * 0.42, 1.12); c.closePath();
+    } },
+    barrel: { w: [1.6, 2.4], h: 0.85, draw(c, w) {
+      rbox(c, 0, 0, w, 0.85, 0.26);
+      hole(c, 0.28, 0.12, 0.05, 0.61); hole(c, w - 0.33, 0.12, 0.05, 0.61);
+      hole(c, w / 2 - 0.025, 0.12, 0.05, 0.61);
+    } },
+
+    // ---- Act IV: the night sky
+    cloud: { w: [2.2, 3.6], h: 0.75, draw(c, w) {
+      box(c, 0.1, 0, w - 0.2, 0.4);
+      disc(c, 0.15, 0.2, 0.2); disc(c, w - 0.15, 0.2, 0.2);
+      for (let x = 0.35; x < w - 0.2; x += 0.5) disc(c, x, 0.42, 0.3);
+    } },
+    halfmoon: { w: [2, 3.2], h: 0.75, draw(c, w) {
+      c.moveTo(w, 0); c.ellipse(w / 2, 0, w / 2, 0.75, 0, 0, Math.PI, false); c.closePath();
+      holeDisc(c, w * 0.35, 0.3, 0.12); holeDisc(c, w * 0.6, 0.45, 0.08); holeDisc(c, w * 0.72, 0.2, 0.06);
+    } },
+    plane: { w: [1.8, 2.8], h: 0.6, draw(c, w) {
+      c.moveTo(0, 0); c.lineTo(w, 0); c.lineTo(w * 0.22, 0.5); c.lineTo(w * 0.3, 0.16); c.closePath();
+      c.moveTo(w * 0.3, 0.16); c.lineTo(w * 0.7, 0.07); c.lineTo(w * 0.25, 0.6); c.closePath();
+    } },
+    swing: { w: [1.6, 2.6], h: 0.16, draw(c, w) {
+      rbox(c, 0, 0, w, 0.15, 0.05);
+      for (let x = 0.25; x < w - 0.2; x += 0.35) box(c, x, 0.15, 0.05, 0.04);
+    } },
+    lantern: { w: [1.2, 1.8], h: 1.55, draw(c, w, h, o, t) {
+      box(c, 0, 0, w, 0.14);
+      rbox(c, w * 0.08, 0.14, w * 0.84, 1.0, 0.32);
+      for (let y = 0.35; y < 1.05; y += 0.2) hole(c, w * 0.2, y, w * 0.6, 0.035);
+      box(c, w * 0.2, 1.14, w * 0.6, 0.1);
+      const sway = Math.sin(t * 2 + o.seed) * 0.06;
+      c.moveTo(w / 2 - 0.02, 1.24); c.lineTo(w / 2 + 0.02, 1.24); c.lineTo(w / 2 + sway + 0.05, 1.55); c.lineTo(w / 2 + sway - 0.05, 1.55); c.closePath();
+    } },
+
+    // ---- birds fly across later acts (no strings; you can ride them)
+    bird: { w: [0.95, 1.1], h: 0.4, strings: false, draw(c, w, h, o, t) {
+      const f = Math.sin(t * 10 + o.seed * 7);
+      c.translate(w, 0); c.scale(-1, 1); // faces left: it flies left
+      c.moveTo(0.05 * w, 0); c.lineTo(0.85 * w, 0);
+      c.quadraticCurveTo(w * 1.02, 0.0, w * 1.08, 0.1); c.lineTo(w * 1.28, 0.16); c.lineTo(w * 1.02, 0.22);
+      c.quadraticCurveTo(w * 0.55, 0.45, w * 0.12, 0.22); c.lineTo(-0.3 * w, 0.05); c.lineTo(-0.28 * w, 0.26); c.lineTo(0.05 * w, 0.14);
+      c.closePath();
+      c.moveTo(w * 0.3, 0.04); c.lineTo(w * 0.62, 0.04); c.lineTo(w * 0.32 - f * 0.08, -0.55 * f); c.closePath();
+    } },
+
+    // ---- huge, faint background shadows (not walkable)
+    window: { deco: true, w: [4.5, 4.5], h: 5.5, draw(c, w) {
+      box(c, 0, 0, w, 5.5);
+      hole(c, 0.3, 0.3, w / 2 - 0.45, 2.3); hole(c, w / 2 + 0.15, 0.3, w / 2 - 0.45, 2.3);
+      hole(c, 0.3, 2.9, w / 2 - 0.45, 2.3); hole(c, w / 2 + 0.15, 2.9, w / 2 - 0.45, 2.3);
+    } },
+    branch: { deco: true, w: [6, 6], h: 4, draw(c, w) {
+      c.moveTo(0, 0.2); c.quadraticCurveTo(w * 0.4, 0.1, w, 1.6); c.lineTo(w, 1.85); c.quadraticCurveTo(w * 0.4, 0.55, 0, 0.6); c.closePath();
+      c.moveTo(w * 0.52, 0.5); c.quadraticCurveTo(w * 0.62, 1.5, w * 0.47, 3.2); c.lineTo(w * 0.42, 3.2); c.quadraticCurveTo(w * 0.55, 1.6, w * 0.45, 0.45); c.closePath();
+      const leaves = [[0.2, 0.9], [0.35, -0.1], [0.6, 0.6], [0.72, 1.7], [0.88, 1.2], [0.4, 2.2], [0.5, 3.4], [0.95, 2.2], [0.1, 0.0]];
+      for (const [lx, ly] of leaves) { c.moveTo(w * lx + 0.45, ly); c.ellipse(w * lx, ly, 0.45, 0.22, 0.5, 0, TAU); }
+    } },
+    lighthouse: { deco: true, w: [3, 3], h: 7, draw(c, w) {
+      c.moveTo(w * 0.3, 1.6); c.lineTo(w * 0.7, 1.6); c.lineTo(w * 0.85, 7); c.lineTo(w * 0.15, 7); c.closePath();
+      hole(c, w * 0.3, 3.0, w * 0.45, 0.35); hole(c, w * 0.26, 4.6, w * 0.53, 0.35);
+      box(c, w * 0.32, 0.7, w * 0.36, 0.9); hole(c, w * 0.38, 0.85, w * 0.24, 0.6);
+      c.moveTo(w * 0.25, 0.7); c.lineTo(w * 0.5, 0); c.lineTo(w * 0.75, 0.7); c.closePath();
+    } },
+    moon: { deco: true, w: [5, 5], h: 5, draw(c, w) {
+      disc(c, w / 2, 2.5, 2.5); holeDisc(c, w * 0.35, 1.8, 0.5); holeDisc(c, w * 0.62, 3.2, 0.7); holeDisc(c, w * 0.7, 1.5, 0.3);
+    } },
+  };
+
+  // ===================================================================================
+  // Game state
+  // ===================================================================================
+  let W = 0, H = 0, dpr = 1, S = 40, oy = 0, viewW = 10, anchorX = 3, curtainY = 44;
+  let lowQuality = false;
+  let mode = "menu";     // menu | play | paused | dead
+  let time = 0, playTime = 0, deadTime = 0;
+  let camX = 0, shake = 0;
+  let objects = [], moths = [], particles = [], popups = [];
+  let gen = null;
+  let curAct = 0, prevAct = 0, actBlend = 1, banner = null;
+  let score = 0, bonus = 0, dist = 0, mothCount = 0;
+  let best = store.get("best", 0), bestDist = store.get("bestDist", 0);
+  let newBest = false, deathLine = "";
+  let tutorialDone = store.get("tutorial", false);
+  let hint = null;
+  const lamp = { x: 0, y: 0 };        // smoothed lamp position, -1..1 on each axis
+  const lampTarget = { x: 0, y: 0 };  // where the player is putting the lamp
+  let lampTravel = 0;
+  const sm = { x: 0, y: 0, vx: 0, vy: 0, plat: null, rel: 0, prevUp: 0, run: 0, squash: 1, blink: 0,
+    flung: false, fade: 1, air: 0, puff: 0 };
+  let pal = null;
+
+  // ===================================================================================
+  // Building the show
+  // ===================================================================================
+  function makeObj(type, x, y, z, w, extra) {
+    const sh = SHAPES[type];
+    w = clamp(w, sh.w[0], sh.w[1]);
+    const o = {
+      type, sh, x, y, z, w, h: sh.h, mx: 0, my: 0, vx: 0, motion: null, seed: rng() * 100,
+      deco: !!sh.deco, strings: sh.strings !== false && !sh.deco,
+      p: { x0: 0, x1: 0, y: 0, vx: 0, vy: 0, o: null }, prev: { x0: 0, x1: 0, y: 0 }, fresh: true,
+    };
+    o.p.o = o;
+    o.detail = sh.detail ? sh.detail(w) : null;
+    if (extra) Object.assign(o, extra);
+    objects.push(o);
+    return o;
+  }
+
+  function resetWorld(seed) {
+    reseed(seed);
+    objects = []; moths = []; particles = []; popups = [];
+    const shelf = makeObj("shelf", -9, 7.2, 0.03, 16);
+    gen = { x: shelf.x + shelf.w, y: shelf.y, L: { x: 0, y: 0 }, n: 0, nextDeco: -4, nextBird: 30 };
+    curAct = 0; prevAct = 0; actBlend = 1; banner = null;
+    score = 0; bonus = 0; dist = 0; mothCount = 0; newBest = false;
+    Object.assign(sm, { x: 0, y: shelf.y, vx: 0, vy: 0, plat: shelf, rel: 9, prevUp: 0, run: 0, squash: 1, flung: false, fade: 1, air: 0 });
+    camX = sm.x - anchorX;
+    generate();
+    updateObjects(1 / 60);
+  }
+
+  // Shadow position of an object for a given lamp position (directional light: depth × lamp).
+  function platAt(o, L) {
+    const sx = o.x + o.mx - K * o.z * L.x;
+    return { x0: sx + 0.04, x1: sx + o.w - 0.04, y: o.y + o.my - K * o.z * L.y, o };
+  }
+
+  // Lays the next stretch of the route. Each platform is placed so that, for some lamp position
+  // (the "intended" light), the jump onto it is comfortable. The lamp the player actually uses is
+  // up to them: the dotted arc shows them what will happen.
+  function genSegment() {
+    const x = gen.x, d = difficultyAt(x), v = speedAt(x), L = gen.L;
+    const ai = actIndexAt(x), act = actOf(ai);
+    const tutorial = gen.n < 3;
+    const ease = clamp(x / 120, 0, 1); // the first stretch of every show is gentler
+
+    // Where the jump lands
+    let ly = clamp(gen.y + rand(lerp(-0.8, -1.4, ease), lerp(1.2, 1.9, ease)), 3.4, 8.4);
+    const dy = ly - gen.y;
+    const tLand = (JUMP + Math.sqrt(JUMP * JUMP + 2 * G * dy)) / G;
+    const landX = x + v * tLand;
+
+    // What it lands on
+    const anchor = gen.n === 0 || rng() < lerp(0.45, 0.3, ease) - 0.16 * d;
+    const z = anchor ? rand(0.03, 0.12) : tutorial ? rand(0.6, 0.9) : rand(0.35, 1.0);
+    const type = pick(act.shapes);
+    const sh = SHAPES[type];
+    let w = clamp(tutorial ? 4 : rand(lerp(3.0, 1.7, d), lerp(4.2, 2.5, d)), sh.w[0], sh.w[1]);
+    let x0 = landX - rand(0.25, 0.45) * w;
+    x0 = Math.max(x0, x + (dy < 0 ? 0.8 : 0.5));
+    x0 = Math.min(x0, landX - 0.4);
+
+    // Place the object so its shadow is there under the current intended light
+    const ox = x0 + K * z * L.x, oy = ly + K * z * L.y;
+
+    // The light Smudge will need for the jump after this one
+    const step = gen.n === 0 ? 0.5 : rand(0.2, lerp(lerp(0.4, 0.55, ease), 1.15, d));
+    const ang = rng() * TAU;
+    const nL = { x: clamp(L.x + Math.cos(ang) * step, -0.8, 0.8), y: clamp(L.y + Math.sin(ang) * step * 0.7, -0.75, 0.75) };
+    let ty = oy - K * z * nL.y;
+    if (ty < 3.0 || ty > 8.8) { nL.y = clamp((oy - clamp(ty, 3.0, 8.8)) / (K * z), -0.95, 0.95); ty = oy - K * z * nL.y; }
+
+    const o = makeObj(type, ox, oy, z, w);
+    if (!anchor && d > 0.12 && rng() < 0.4) {
+      o.motion = rng() < 0.5
+        ? { kind: "bob", amp: rand(0.25, 0.55), f: rand(1.2, 2.0), ph: rng() * TAU }
+        : { kind: "swing", amp: rand(0.3, 0.7), f: rand(1.4, 2.2), ph: rng() * TAU };
+    }
+
+    // Moths along the intended jump arc
+    if (gen.n > 0 && rng() < 0.6) {
+      const n = 2 + Math.floor(rng() * 2);
+      for (let i = 0; i < n; i++) {
+        const t = tLand * (0.25 + i * 0.18);
+        if (t > tLand * 0.85) break;
+        addMoth(x + v * t, gen.y - JUMP * t + 0.5 * G * t * t - 0.45);
+      }
+    }
+    // Sometimes a cluster high up: only a flicked Smudge reaches it
+    if (gen.n > 3 && rng() < 0.13) {
+      const hx = x + v * tLand * 0.5, hy = Math.max(0.9, gen.y - 4.3);
+      for (let i = 0; i < 3; i++) addMoth(hx + (i - 1) * 0.55, hy + Math.abs(i - 1) * 0.3, true);
+    }
+
+    // Extra shadows: distractions, shortcuts and second chances
+    const extras = (rng() < 0.7 ? 1 : 0) + (d > 0.4 && rng() < 0.45 ? 1 : 0);
+    for (let i = 0; i < extras; i++) {
+      const et = pick(act.shapes), ez = rand(0.35, 1.1); // never pinned to the wall, so never a fixed dead end
+      const ew = rand(SHAPES[et].w[0], SHAPES[et].w[1]);
+      const ex = rand(x - 1, landX + 2), ey = rand(2.6, 8.6);
+      makeObj(et, ex + K * ez * L.x, ey + K * ez * L.y, ez, ew);
+    }
+
+    // Background silhouettes and birds
+    if (x > gen.nextDeco) {
+      const dz = 1.6;
+      const dt = SHAPES[act.deco];
+      makeObj(act.deco, x + rand(2, 8), rand(0.6, 9.4 - dt.h), dz, dt.w[0]);
+      gen.nextDeco = x + rand(10, 17);
+    }
+    if (act.birds && x > gen.nextBird) {
+      const bz = rand(0.3, 0.8);
+      makeObj("bird", x + rand(10, 16), rand(3.2, 6.5), bz, 1, { vx: -rand(1.1, 1.7) });
+      gen.nextBird = x + rand(12, 30);
+    }
+
+    gen.x = ox + o.w - 0.04 - K * z * nL.x;
+    gen.y = ty;
+    gen.L = nL;
+    gen.n++;
+  }
+
+  function addMoth(x, y, high) {
+    moths.push({ x, y, bx: x, by: y, seed: Math.random() * 100, high: !!high, got: false });
+  }
+
+  function generate() {
+    while (gen.x < camX + viewW + 16) genSegment();
+    // forget what has scrolled far behind (deep shadows can slide back into view, so keep a margin)
+    const left = camX - K * 1.7 - 8;
+    objects = objects.filter(o => o === sm.plat || o.x + o.mx + o.w + K * o.z + 1 > left);
+    moths = moths.filter(m => m.x > left && !m.got);
+  }
+
+  // ===================================================================================
+  // Simulation
+  // ===================================================================================
+  function updateObjects(dt) {
+    for (const o of objects) {
+      if (o.motion) {
+        const m = o.motion;
+        if (m.kind === "swing") o.mx = m.amp * Math.sin(time * m.f + m.ph);
+        else o.my = m.amp * Math.sin(time * m.f + m.ph);
+      }
+      if (o.vx) { o.mx += o.vx * dt; o.my = 0.22 * Math.sin(time * 2.6 + o.seed); }
+      o.sx = o.x + o.mx - K * o.z * lamp.x;
+      o.sy = o.y + o.my - K * o.z * lamp.y;
+      if (o.deco) continue;
+      const p = o.p, q = o.prev;
+      q.x0 = p.x0; q.x1 = p.x1; q.y = p.y;
+      p.x0 = o.sx + 0.04; p.x1 = o.sx + o.w - 0.04; p.y = o.sy;
+      if (o.fresh) { q.x0 = p.x0; q.x1 = p.x1; q.y = p.y; o.fresh = false; }
+      p.vx = (p.x0 - q.x0) / dt; p.vy = (p.y - q.y) / dt;
+    }
+  }
+
+  function land(o, catchBonus) {
+    const P = o.p;
+    sm.plat = o; sm.rel = clamp(sm.x - P.x0, 0, P.x1 - P.x0); sm.y = P.y; sm.prevUp = 0;
+    sm.squash = 0.66;
+    audio.land(clamp(sm.vy / 16, 0.3, 1));
+    for (let i = 0; i < 6; i++) puff(sm.x + frand(-0.3, 0.3), sm.y - 0.05, frand(-1.6, 1.6), frand(-1.2, -0.2), 0.45, 0.12);
+    if (sm.flung) { addBonus(20, "Fling!"); sm.flung = false; }
+    else if (catchBonus) addBonus(15, "Catch!");
+  }
+
+  // A shadow moving up fast as Smudge leaves its edge throws him higher.
+  const jumpBoost = vy => (vy < -4 ? clamp((vy + 4) * 0.8, -6, 0) : 0);
+
+  function jumpOff(P) {
+    const v = speedAt(sm.x);
+    sm.vy = -JUMP + jumpBoost(P.vy);
+    sm.vx = v;
+    sm.flung = P.vy < -7;
+    sm.plat = null; sm.air = 0;
+    sm.squash = 1.3;
+    audio.jump();
+    for (let i = 0; i < 3; i++) puff(sm.x - 0.1, sm.y - 0.05, frand(-1.5, -0.4), frand(-0.6, 0), 0.35, 0.1);
+  }
+
+  function updateSmudge(dt) {
+    const v = speedAt(sm.x);
+    const prevY = sm.y;
+    if (sm.plat) {
+      const o = sm.plat, P = o.p;
+      sm.rel += v * dt;
+      sm.x = P.x0 + sm.rel; sm.y = P.y;
+      sm.run += dt * v * 5.2;
+      const up = -P.vy;
+      // A shadow rising fast and then stopping throws Smudge into the air (a "flick").
+      if (sm.prevUp > 6 && (sm.prevUp - up) / dt > G * 1.2) {
+        sm.plat = null; sm.air = 0;
+        sm.vy = -Math.min(sm.prevUp, 13.5);
+        sm.vx = v;
+        sm.flung = sm.prevUp > 9;
+        sm.squash = 1.35;
+        audio.fling(); return;
+      }
+      sm.prevUp = up;
+      if (sm.rel > P.x1 - P.x0 + 0.02) { jumpOff(P); return; }
+      // Another shadow sweeping up through his feet scoops him up.
+      for (const q of objects) {
+        if (q === o || q.deco) continue;
+        if (sm.x < q.p.x0 - 0.05 || sm.x > q.p.x1 + 0.05) continue;
+        if (q.prev.y >= prevY - 0.001 && q.p.y < sm.y - 0.02) { sm.vy = q.p.vy; land(q, false); return; }
+      }
+    } else {
+      sm.air += dt;
+      sm.vy += G * dt;
+      sm.vx = damp(sm.vx, v, 1.5, dt);
+      sm.x += sm.vx * dt; sm.y += sm.vy * dt;
+      let bestO = null;
+      for (const o of objects) {
+        if (o.deco) continue;
+        const P = o.p, Q = o.prev;
+        if (sm.x < P.x0 - 0.12 || sm.x > P.x1 + 0.12) continue;
+        if (prevY <= Q.y + 0.001 && sm.y >= P.y && (!bestO || P.y < bestO.p.y)) bestO = o;
+      }
+      if (bestO) {
+        const caught = bestO.p.vy < -4 && sm.air > 0.2;
+        sm.y = bestO.p.y; land(bestO, caught);
+      }
+      sm.puff -= dt;
+      if (sm.puff < 0) { sm.puff = 0.04; puff(sm.x - 0.2, sm.y - 0.4, frand(-0.6, -0.2), frand(-0.3, 0.3), 0.3, 0.07); }
+    }
+    sm.squash = damp(sm.squash, 1, 10, dt);
+    if (sm.y > FLOOR - 0.02) die();
+  }
+
+  function addBonus(n, label) {
+    bonus += n;
+    popups.push({ x: sm.x, y: sm.y - 1.1, text: `${label} +${n}`, life: 1.2, max: 1.2, big: true });
+    audio.chime(label === "Fling!" ? 4 : 2);
+  }
+
+  function updateMoths(dt) {
+    for (const m of moths) {
+      m.x = m.bx + Math.sin(time * 1.7 + m.seed) * 0.12;
+      m.y = m.by + Math.sin(time * 2.3 + m.seed * 2) * 0.1;
+      if (mode !== "play" || m.got) continue;
+      const dx = m.x - sm.x, dy = m.y - (sm.y - 0.42);
+      if (dx * dx + dy * dy < 0.36) {
+        m.got = true; mothCount++; bonus += 5;
+        popups.push({ x: m.x, y: m.y - 0.3, text: "+5", life: 0.8, max: 0.8 });
+        audio.moth(mothCount);
+        for (let i = 0; i < 7; i++) {
+          const a = frand(0, TAU);
+          particles.push({ x: m.x, y: m.y, vx: Math.cos(a) * 2.2, vy: Math.sin(a) * 2.2, life: 0.45, max: 0.45, r: 0.06, kind: "spark", g: 0 });
+        }
+      }
+    }
+  }
+
+  function puff(x, y, vx, vy, life, r) {
+    particles.push({ x, y, vx, vy, life, max: life, r, kind: "puff", g: -1 });
+  }
+
+  function updateParticles(dt) {
+    for (const p of particles) { p.life -= dt; p.vy += p.g * dt; p.x += p.vx * dt; p.y += p.vy * dt; }
+    particles = particles.filter(p => p.life > 0);
+    for (const p of popups) { p.life -= dt; p.y -= dt * 0.9; }
+    popups = popups.filter(p => p.life > 0);
+  }
+
+  function die() {
+    if (mode !== "play") return;
+    mode = "dead"; deadTime = 0; shake = 0.35;
+    sm.plat = null;
+    score = Math.floor(dist) + bonus;
+    if (score > best) { best = score; newBest = true; store.set("best", best); }
+    if (dist > bestDist) { bestDist = Math.floor(dist); store.set("bestDist", bestDist); }
+    if (dist > 80 && !tutorialDone) { tutorialDone = true; store.set("tutorial", true); }
+    deathLine = pick(["Smudge melted in the footlights.", "Too much light!", "Lights out for Smudge.", "The footlights got him."]);
+    audio.die();
+    for (let i = 0; i < 34; i++) {
+      particles.push({ x: sm.x + frand(-0.3, 0.3), y: Math.min(sm.y, FLOOR) - frand(0, 0.6), vx: frand(-1.4, 1.4), vy: frand(-4.5, -1),
+        life: frand(0.6, 1.3), max: 1.3, r: frand(0.07, 0.16), kind: "puff", g: 1.5 });
+    }
+  }
+
+  function updateCamera(dt) {
+    camX = damp(camX, sm.x - anchorX, 5, dt);
+    camX = clamp(camX, sm.x - viewW + 1.5, sm.x - 0.8);
+  }
+
+  function updateLamp(dt) {
+    let kx = 0, ky = 0;
+    if (keys.has("left")) kx -= 1;
+    if (keys.has("right")) kx += 1;
+    if (keys.has("up")) ky -= 1;
+    if (keys.has("down")) ky += 1;
+    if (kx || ky) {
+      lampTarget.x = clamp(lampTarget.x + kx * 1.6 * dt, -1, 1);
+      lampTarget.y = clamp(lampTarget.y + ky * 1.6 * dt, -1, 1);
+    }
+    const ox = lamp.x, oy2 = lamp.y;
+    lamp.x = damp(lamp.x, lampTarget.x, 16, dt);
+    lamp.y = damp(lamp.y, lampTarget.y, 16, dt);
+    if (mode === "play") lampTravel += Math.abs(lamp.x - ox) + Math.abs(lamp.y - oy2);
+  }
+
+  function updateHints(dt) {
+    if (mode !== "play") return;
+    if (hint) { hint.t += dt; if (hint.until && hint.t > hint.until) hint = null; }
+    if (tutorialDone) return;
+    if (hint && hint.id === "lamp" && lampTravel > 0.7 && hint.t > 1.5) hint = null;
+    if (!hint && !shownHints.has("arc") && dist > 9) showHint("arc", "Make the dotted arc land on a shadow", 5);
+    if (!hint && !shownHints.has("depth") && dist > 45) showHint("depth", "Pale, blurry shadows slide the furthest", 5);
+    if (!hint && !shownHints.has("flick") && dist > 110) showHint("flick", "Flick a shadow upward to throw Smudge", 5);
+  }
+  const shownHints = new Set();
+  function showHint(id, text, until) { shownHints.add(id); hint = { id, text, t: 0, until }; }
+
+  function step(dt) {
+    time += dt;
+    updateLamp(dt);
+    if (AUTOPILOT && mode === "play") autopilot(dt);
+    updateObjects(dt);
+    if (mode === "play") {
+      playTime += dt;
+      updateSmudge(dt);
+      if (mode === "play") {
+        dist = Math.max(dist, sm.x - START_X);
+        score = Math.floor(dist) + bonus;
+        updateCamera(dt);
+        const ai = actIndexAt(sm.x);
+        if (ai > curAct) {
+          prevAct = curAct; curAct = ai; actBlend = 0;
+          banner = { title: actTitle(ai), name: actOf(ai).name, t: 0 };
+          audio.fanfare();
+        }
+      }
+    } else if (mode === "menu") {
+      const P = sm.plat.p; sm.x = P.x0 + sm.rel; sm.y = P.y;
+    } else if (mode === "dead") {
+      deadTime += dt;
+      sm.fade = Math.max(0, sm.fade - dt * 4);
+    }
+    generate();
+    updateMoths(dt);
+    updateParticles(dt);
+    updateHints(dt);
+    actBlend = Math.min(1, actBlend + dt / 2.5);
+    if (banner) { banner.t += dt; if (banner.t > 3.6) banner = null; }
+    shake = Math.max(0, shake - dt);
+    if (Math.random() < dt / 3.5) sm.blink = 0.12;
+    sm.blink = Math.max(0, sm.blink - dt);
+  }
+
+  // ===================================================================================
+  // Prediction: where will Smudge land if the lamp is at L?
+  // ===================================================================================
+  function predict(L, withPoints, liveVelocity) {
+    let x, y, vx, vy;
+    const v = speedAt(sm.x);
+    let cur = null;
+    if (sm.plat) {
+      cur = platAt(sm.plat, L);
+      x = cur.x1; y = cur.y; vx = v; vy = -JUMP + (liveVelocity ? jumpBoost(sm.plat.p.vy) : 0);
+    } else { x = sm.x; y = sm.y; vx = sm.vx; vy = sm.vy; }
+    const plats = [];
+    for (const o of objects) {
+      if (o.deco || o === sm.plat) continue;
+      const P = platAt(o, L);
+      if (P.x1 > x - 0.5 && P.x0 < x + 14) plats.push(P);
+    }
+    const pts = withPoints ? [] : null;
+    const h = 1 / 60;
+    for (let i = 0; i < 200; i++) {
+      const py = y;
+      vy += G * h; vx = damp(vx, v, 1.5, h); x += vx * h; y += vy * h;
+      if (pts && i % 3 === 1) pts.push(x, y);
+      let land = null;
+      for (const P of plats) {
+        if (x >= P.x0 - 0.12 && x <= P.x1 + 0.12 && py <= P.y && y >= P.y && (!land || P.y < land.y)) land = P;
+      }
+      if (land) return { pts, land, x, y: land.y, cur };
+      if (y > FLOOR) return { pts, land: null, x, y: FLOOR, cur };
+    }
+    return { pts, land: null, x, y, cur };
+  }
+
+  // Playtesting bot (?autopilot): searches lamp positions until the arc lands somewhere safe.
+  const bot = { t: 0, stuck: [], reaction: 0.1 };
+  function autopilot(dt) {
+    bot.t -= dt;
+    if (bot.t > 0) return;
+    bot.t = bot.reaction;
+    const safe = r => r.land && r.land.y < FLOOR - 0.8 && (!r.cur || r.cur.y < FLOOR - 0.5);
+    if (safe(predict(lampTarget, false))) return;
+    let found = null, bd = 1e9;
+    for (let i = -8; i <= 8; i++) for (let j = -8; j <= 8; j++) {
+      const L = { x: i / 8 * 0.95, y: j / 8 * 0.95 };
+      const r = predict(L, false);
+      if (!safe(r)) continue;
+      const dd = Math.hypot(L.x - lampTarget.x, L.y - lampTarget.y);
+      if (dd < bd) { bd = dd; found = L; }
+    }
+    if (found) { lampTarget.x = found.x; lampTarget.y = found.y; }
+    else bot.stuck.push({ x: +sm.x.toFixed(1), y: +sm.y.toFixed(1), grounded: !!sm.plat, plat: sm.plat && sm.plat.type, z: sm.plat && +sm.plat.z.toFixed(2) });
+  }
+
+  // ===================================================================================
+  // Sound: a small music box and soft effects, all synthesized
+  // ===================================================================================
+  const audio = {
+    ctx: null, out: null, music: null, fx: null, noiseBuf: null, muted: store.get("muted", false),
+    next: 0, stepN: 0, deg: 5,
+    init() {
+      if (this.ctx) { if (this.ctx.state === "suspended") this.ctx.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const c = this.ctx = new AC();
+      this.out = c.createGain(); this.out.gain.value = this.muted ? 0 : 0.9; this.out.connect(c.destination);
+      // a soft echo shared by music and effects
+      const delay = c.createDelay(1); delay.delayTime.value = 0.32;
+      const fb = c.createGain(); fb.gain.value = 0.3;
+      const lp = c.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 2200;
+      delay.connect(lp); lp.connect(fb); fb.connect(delay); lp.connect(this.out);
+      this.music = c.createGain(); this.music.gain.value = 0.55; this.music.connect(this.out); this.music.connect(delay);
+      this.fx = c.createGain(); this.fx.gain.value = 0.8; this.fx.connect(this.out);
+      const fxSend = c.createGain(); fxSend.gain.value = 0.25; this.fx.connect(fxSend); fxSend.connect(delay);
+      this.noiseBuf = c.createBuffer(1, c.sampleRate, c.sampleRate);
+      const data = this.noiseBuf.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      this.next = c.currentTime + 0.1;
+    },
+    toggleMute() {
+      this.muted = !this.muted; store.set("muted", this.muted);
+      if (this.out) this.out.gain.setTargetAtTime(this.muted ? 0 : 0.9, this.ctx.currentTime, 0.03);
+    },
+    ready() { return this.ctx && this.ctx.state === "running"; },
+    tone(freq, t, dur, { type = "sine", vol = 0.2, attack = 0.005, slide = 0, dest = null } = {}) {
+      const c = this.ctx, o = c.createOscillator(), g = c.createGain();
+      o.type = type; o.frequency.setValueAtTime(freq, t);
+      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(20, slide), t + dur);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(vol, t + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(dest || this.fx);
+      o.start(t); o.stop(t + dur + 0.05);
+    },
+    noise(t, dur, { vol = 0.2, freq = 800, q = 1, type = "lowpass", sweep = 0 } = {}) {
+      const c = this.ctx, s = c.createBufferSource(), f = c.createBiquadFilter(), g = c.createGain();
+      s.buffer = this.noiseBuf; f.type = type; f.frequency.setValueAtTime(freq, t); f.Q.value = q;
+      if (sweep) f.frequency.exponentialRampToValueAtTime(sweep, t + dur);
+      g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      s.connect(f); f.connect(g); g.connect(this.fx);
+      s.start(t); s.stop(t + dur + 0.05);
+    },
+    midi: n => 440 * Math.pow(2, (n - 69) / 12),
+    noteOf(act, deg) { const sc = act.scale; return act.root + 12 * Math.floor(deg / sc.length) + sc[((deg % sc.length) + sc.length) % sc.length]; },
+    musicBox(freq, t, vol) {
+      this.tone(freq, t, 1.4, { vol, dest: this.music });
+      this.tone(freq * 2.003, t, 0.5, { type: "triangle", vol: vol * 0.22, dest: this.music });
+    },
+    update() {
+      if (!this.ready()) return;
+      const c = this.ctx, act = actOf(curAct);
+      const spb = 60 / act.bpm / 2;
+      if (this.next < c.currentTime - 0.5) this.next = c.currentTime + 0.05;
+      while (this.next < c.currentTime + 0.25) {
+        const t = this.next, s = this.stepN;
+        const playing = mode === "play", calm = mode !== "play";
+        if (mode !== "dead") {
+          if (s % 8 === 0) this.tone(this.midi(act.root - 24), t, 2.2, { vol: calm ? 0.06 : 0.1, attack: 0.02, dest: this.music });
+          if (s % 8 === 4) this.tone(this.midi(act.root - 24 + 7), t, 1.8, { vol: calm ? 0.04 : 0.07, attack: 0.02, dest: this.music });
+          const chance = s % 2 === 0 ? (playing ? 0.8 : 0.45) : (playing ? 0.35 : 0.1);
+          if (Math.random() < chance) {
+            this.deg = clamp(this.deg + Math.floor(frand(-2, 3)), 0, act.scale.length * 2);
+            this.musicBox(this.midi(this.noteOf(act, this.deg) + 12), t, playing ? 0.07 : 0.05);
+          }
+        }
+        this.next += spb; this.stepN++;
+      }
+    },
+    jump() { if (!this.ready()) return; const t = this.ctx.currentTime; this.tone(320, t, 0.14, { type: "triangle", vol: 0.1, slide: 640 }); },
+    land(k) {
+      if (!this.ready()) return; const t = this.ctx.currentTime;
+      this.noise(t, 0.08, { vol: 0.12 * k, freq: 500 });
+      this.tone(150, t, 0.1, { vol: 0.12 * k, slide: 70 });
+    },
+    fling() {
+      if (!this.ready()) return; const t = this.ctx.currentTime;
+      this.noise(t, 0.35, { vol: 0.12, freq: 400, type: "bandpass", q: 3, sweep: 3000 });
+      this.tone(300, t, 0.3, { type: "triangle", vol: 0.08, slide: 1200 });
+    },
+    moth(n) {
+      if (!this.ready()) return; const t = this.ctx.currentTime, act = actOf(curAct);
+      const note = this.noteOf(act, 7 + (n % 6)) + 12;
+      this.tone(this.midi(note), t, 0.4, { vol: 0.09 });
+      this.tone(this.midi(note + 12), t + 0.04, 0.3, { vol: 0.04, type: "triangle" });
+    },
+    chime(steps) {
+      if (!this.ready()) return; const t = this.ctx.currentTime, act = actOf(curAct);
+      for (let i = 0; i < steps; i++) this.tone(this.midi(this.noteOf(act, 5 + i * 2) + 12), t + i * 0.06, 0.5, { vol: 0.07 });
+    },
+    fanfare() {
+      if (!this.ready()) return; const t = this.ctx.currentTime, act = actOf(curAct);
+      [0, 2, 4, 7].forEach((d, i) => this.musicBox(this.midi(this.noteOf(act, d) + 12), t + i * 0.12, 0.1));
+    },
+    die() {
+      if (!this.ready()) return; const t = this.ctx.currentTime;
+      this.tone(520, t, 0.9, { type: "triangle", vol: 0.12, slide: 60 });
+      this.noise(t, 0.7, { vol: 0.15, freq: 3000, type: "highpass", sweep: 600 });
+    },
+    click() { if (!this.ready()) return; this.tone(660, this.ctx.currentTime, 0.08, { vol: 0.06 }); },
+  };
+
+  // ===================================================================================
+  // Input
+  // ===================================================================================
+  const keys = new Set();
+  const KEYMAP = { ArrowLeft: "left", KeyA: "left", ArrowRight: "right", KeyD: "right", ArrowUp: "up", KeyW: "up", ArrowDown: "down", KeyS: "down" };
+  let inputKind = matchMedia("(pointer: coarse)").matches ? "touch" : "mouse";
+  let touchId = null, touchLast = null;
+  const buttons = { pause: null, mute: null };
+
+  function lampFromScreen(cx, cy) {
+    lampTarget.x = clamp((cx - W / 2) / (W * 0.42), -1, 1);
+    lampTarget.y = clamp((cy - H / 2) / (H * 0.42), -1, 1);
+  }
+  function lampScreen() { return [W / 2 + lamp.x * W * 0.42, H / 2 + lamp.y * H * 0.42]; }
+
+  function hitButton(x, y) {
+    for (const k of ["mute", "pause"]) {
+      const b = buttons[k];
+      if (b && b.on && Math.hypot(x - b.x, y - b.y) < b.r + 10) {
+        audio.click();
+        if (k === "mute") audio.toggleMute();
+        else togglePause();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function primaryAction() {
+    if (mode === "menu") startGame();
+    else if (mode === "dead" && deadTime > 0.9) restart();
+    else if (mode === "paused") togglePause();
+  }
+
+  function startGame() {
+    mode = "play"; playTime = 0; lampTravel = 0;
+    hint = null; shownHints.clear();
+    if (!tutorialDone) showHint("lamp", () => (inputKind === "touch" ? "Drag anywhere to move the lamp" :
+      inputKind === "keys" ? "Arrow keys move the lamp" : "Move the mouse to move the lamp"), 0);
+    banner = tutorialDone ? { title: actTitle(0), name: ACTS[0].name, t: 0.4 } : null;
+    audio.fanfare();
+  }
+  function restart() {
+    resetWorld((Math.random() * 1e9) | 0);
+    startGame();
+  }
+  function togglePause() {
+    if (mode === "play") mode = "paused";
+    else if (mode === "paused") mode = "play";
+  }
+
+  canvas.addEventListener("pointerdown", e => {
+    audio.init();
+    canvas.focus();
+    inputKind = e.pointerType === "mouse" ? "mouse" : "touch";
+    if (hitButton(e.clientX, e.clientY)) return;
+    if (e.pointerType === "mouse") lampFromScreen(e.clientX, e.clientY);
+    else { touchId = e.pointerId; touchLast = [e.clientX, e.clientY]; }
+    primaryAction();
+  });
+  canvas.addEventListener("pointermove", e => {
+    if (e.pointerType === "mouse") { inputKind = "mouse"; lampFromScreen(e.clientX, e.clientY); return; }
+    if (e.pointerId !== touchId || !touchLast) return;
+    // Touch drags the lamp relative to where it is, so a finger never hides it.
+    const m = Math.min(W, H) * 0.42;
+    lampTarget.x = clamp(lampTarget.x + (e.clientX - touchLast[0]) / m * 1.1, -1, 1);
+    lampTarget.y = clamp(lampTarget.y + (e.clientY - touchLast[1]) / m * 1.1, -1, 1);
+    touchLast = [e.clientX, e.clientY];
+  });
+  const endTouch = e => { if (e.pointerId === touchId) { touchId = null; touchLast = null; } };
+  canvas.addEventListener("pointerup", endTouch);
+  canvas.addEventListener("pointercancel", endTouch);
+  canvas.addEventListener("contextmenu", e => e.preventDefault());
+
+  window.addEventListener("keydown", e => {
+    audio.init();
+    const k = KEYMAP[e.code];
+    if (k) { keys.add(k); inputKind = "keys"; e.preventDefault(); return; }
+    if (e.code === "Space" || e.code === "Enter") { e.preventDefault(); inputKind = "keys"; if (!e.repeat) primaryAction(); }
+    else if (e.code === "KeyP" || e.code === "Escape") togglePause();
+    else if (e.code === "KeyM") audio.toggleMute();
+    else if (e.code === "KeyR" && (mode === "dead" || mode === "paused")) restart();
+  });
+  window.addEventListener("keyup", e => { const k = KEYMAP[e.code]; if (k) keys.delete(k); });
+  window.addEventListener("blur", () => { keys.clear(); if (mode === "play") mode = "paused"; });
+  document.addEventListener("visibilitychange", () => { if (document.hidden && mode === "play") mode = "paused"; });
+
+  // ===================================================================================
+  // Drawing
+  // ===================================================================================
+  let paper = null;
+  function makePaper() {
+    const c = document.createElement("canvas");
+    c.width = c.height = 256;
+    const g = c.getContext("2d");
+    for (let i = 0; i < 2600; i++) {
+      g.fillStyle = Math.random() < 0.5 ? `rgba(60,30,20,${frand(0.02, 0.07)})` : `rgba(255,255,255,${frand(0.03, 0.09)})`;
+      g.fillRect(Math.random() * 256, Math.random() * 256, frand(0.6, 2.2), frand(0.6, 2.2));
+    }
+    for (let i = 0; i < 40; i++) { // paper fibres
+      g.strokeStyle = `rgba(80,50,30,${frand(0.02, 0.05)})`; g.lineWidth = 0.7;
+      const x = Math.random() * 256, y = Math.random() * 256, a = frand(0, TAU), l = frand(6, 20);
+      g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.cos(a) * l, y + Math.sin(a) * l); g.stroke();
+    }
+    paper = ctx.createPattern(c, "repeat");
+  }
+
+  function resize() {
+    W = window.innerWidth; H = window.innerHeight;
+    dpr = Math.min(2, window.devicePixelRatio || 1) * (lowQuality ? 0.6 : 1);
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    S = Math.min(H / VIEW_H, W / 11); // narrow screens zoom out so the next landing stays in view
+    viewW = W / S;
+    const extra = Math.max(0, H - VIEW_H * S);
+    oy = 0.6 * S + extra * 0.4;
+    curtainY = Math.max(44, Math.min(oy + 0.25 * S, H * 0.09 + 20));
+    anchorX = Math.min(6, viewW * (viewW < 14 ? 0.2 : 0.3));
+  }
+
+  function computePalette() {
+    const a = actOf(curAct), b = actOf(prevAct), t = actBlend * actBlend * (3 - 2 * actBlend);
+    pal = {};
+    for (const k of ["wall", "edge", "glow", "shade", "accent"]) pal[k] = mixRGB(b[k + "RGB"], a[k + "RGB"], t);
+  }
+
+  const toSX = x => (x - camX) * S;
+  const toSY = y => y * S + oy;
+  function worldTransform() {
+    const sx = shake > 0 ? frand(-1, 1) * shake * 14 : 0, sy = shake > 0 ? frand(-1, 1) * shake * 14 : 0;
+    ctx.setTransform(S * dpr, 0, 0, S * dpr, (-camX * S + sx) * dpr, (oy + sy) * dpr);
+  }
+  const screenTransform = () => ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  function drawWall() {
+    screenTransform();
+    ctx.fillStyle = rgba(pal.wall);
+    ctx.fillRect(0, 0, W, H);
+    const [lx, ly] = lampScreen();
+    const R = Math.hypot(W, H) * 0.9;
+    const g = ctx.createRadialGradient(lx, ly, 0, lx, ly, R);
+    g.addColorStop(0, rgba(pal.glow, 0.95));
+    g.addColorStop(0.22, rgba(pal.glow, 0.35));
+    g.addColorStop(0.5, rgba(pal.wall, 0));
+    g.addColorStop(1, rgba(pal.edge, 0.6));
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    const halo = ctx.createRadialGradient(lx, ly, 0, lx, ly, Math.min(W, H) * 0.12);
+    halo.addColorStop(0, "rgba(255,255,248,0.9)"); halo.addColorStop(1, "rgba(255,255,248,0)");
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, W, H);
+    if (paper) {
+      ctx.save();
+      ctx.translate(-((camX * S) % 256), 0);
+      ctx.fillStyle = paper;
+      ctx.fillRect(0, 0, W + 256, H);
+      ctx.restore();
+    }
+  }
+
+  function drawWallpaper() {
+    worldTransform();
+    const act = actOf(curAct);
+    ctx.fillStyle = rgba(pal.shade, 0.055 * actBlend);
+    ctx.strokeStyle = rgba(pal.shade, 0.06 * actBlend);
+    ctx.lineWidth = 0.05;
+    const sp = 1.6;
+    const x0 = Math.floor(camX / sp) * sp - sp, x1 = camX + viewW + sp;
+    const yTop = Math.floor(-oy / S / sp) * sp, yBot = (H - oy) / S + sp;
+    ctx.beginPath();
+    for (let y = yTop; y < yBot; y += sp) {
+      const row = Math.round(y / sp);
+      for (let x = x0; x < x1; x += sp) {
+        const cx = x + (row % 2 ? sp / 2 : 0), cy = y;
+        if (act.motif === "diamond") { ctx.moveTo(cx, cy - 0.16); ctx.lineTo(cx + 0.1, cy); ctx.lineTo(cx, cy + 0.16); ctx.lineTo(cx - 0.1, cy); ctx.closePath(); }
+        else if (act.motif === "leaf") { ctx.moveTo(cx + 0.18, cy); ctx.ellipse(cx, cy, 0.18, 0.07, -0.6 + (row % 2) * 1.2, 0, TAU); }
+        else if (act.motif === "star") { ctx.moveTo(cx, cy - 0.14); ctx.lineTo(cx + 0.03, cy - 0.03); ctx.lineTo(cx + 0.14, cy); ctx.lineTo(cx + 0.03, cy + 0.03); ctx.lineTo(cx, cy + 0.14); ctx.lineTo(cx - 0.03, cy + 0.03); ctx.lineTo(cx - 0.14, cy); ctx.lineTo(cx - 0.03, cy - 0.03); ctx.closePath(); }
+      }
+    }
+    if (act.motif === "wave") {
+      ctx.stroke();
+      ctx.beginPath();
+      for (let y = yTop; y < yBot; y += sp) for (let x = x0; x < x1; x += sp) {
+        const cx = x + (Math.round(y / sp) % 2 ? sp / 2 : 0);
+        ctx.moveTo(cx - 0.25, y); ctx.quadraticCurveTo(cx - 0.12, y - 0.12, cx, y); ctx.quadraticCurveTo(cx + 0.12, y + 0.12, cx + 0.25, y);
+      }
+      ctx.stroke();
+    } else ctx.fill();
+  }
+
+  function drawShadowObj(o) {
+    const z = o.z;
+    if (o.sx > camX + viewW + 1 || o.sx + o.w + 1 < camX) return;
+    let a, blur;
+    if (o.deco) { a = 0.075; blur = 0.35; }
+    else { a = clamp(0.92 - 0.42 * z, 0.45, 0.92); blur = 0.015 + 0.1 * z; }
+    const col = rgba(pal.shade, a);
+    ctx.save();
+    ctx.translate(o.sx, o.sy);
+    if (o.strings) {
+      ctx.strokeStyle = rgba(pal.shade, a * 0.55);
+      ctx.lineWidth = 0.03 + 0.02 * z;
+      ctx.beginPath();
+      for (const f of [0.15, 0.85]) {
+        const ax = o.w * f;
+        const topX = ax - o.mx * 1.6; // pendulums swing from a fixed point above
+        ctx.moveTo(ax, 0.02); ctx.lineTo(topX, -o.sy - oy / S - 1);
+      }
+      ctx.stroke();
+    }
+    ctx.fillStyle = col;
+    if (!lowQuality) { ctx.shadowColor = col; ctx.shadowBlur = blur * S * dpr; }
+    ctx.beginPath();
+    o.sh.draw(ctx, o.w, o.h, o, time);
+    ctx.fill("nonzero");
+    ctx.restore();
+  }
+
+  function drawMoth(m) {
+    const f = Math.abs(Math.sin(time * 16 + m.seed));
+    const s = m.high ? 0.3 : 0.24;
+    ctx.save();
+    ctx.translate(m.x, m.y);
+    ctx.fillStyle = rgba(pal.shade, 0.92);
+    const open = 0.35 + 0.65 * f;
+    const wing = (x, y, rx, ry, rot) => { ctx.beginPath(); ctx.ellipse(x, y, rx, ry, rot, 0, TAU); ctx.fill(); };
+    wing(-s * 0.55, -s * 0.15, s * 0.6 * open, s * 0.45, -0.5);
+    wing(s * 0.55, -s * 0.15, s * 0.6 * open, s * 0.45, 0.5);
+    wing(-s * 0.35, s * 0.3, s * 0.35 * open, s * 0.3, 0.6);
+    wing(s * 0.35, s * 0.3, s * 0.35 * open, s * 0.3, -0.6);
+    ctx.beginPath(); ctx.ellipse(0, 0.02, s * 0.12, s * 0.45, 0, 0, TAU); ctx.fill();
+    ctx.strokeStyle = rgba(pal.shade, 0.8); ctx.lineWidth = 0.025;
+    ctx.beginPath(); ctx.moveTo(-0.02, -s * 0.4); ctx.lineTo(-s * 0.35, -s * 0.9); ctx.moveTo(0.02, -s * 0.4); ctx.lineTo(s * 0.35, -s * 0.9); ctx.stroke();
+    if (m.high) { // a faint halo so the high ones read as a prize
+      ctx.strokeStyle = rgba(pal.accent, 0.35 + 0.2 * Math.sin(time * 4 + m.seed)); ctx.lineWidth = 0.04;
+      ctx.beginPath(); ctx.arc(0, 0, 0.42, 0, TAU); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawSmudge() {
+    if (sm.fade <= 0) return;
+    const col = rgba(pal.shade, sm.fade);
+    ctx.save();
+    ctx.translate(sm.x, sm.y);
+    const sq = sm.squash;
+    ctx.scale(1 / Math.sqrt(sq), sq);
+    const grounded = !!sm.plat;
+    const bob = grounded && mode === "play" ? Math.abs(Math.sin(sm.run)) * -0.05 : 0;
+    const lean = grounded ? 0 : clamp(sm.vy / 40, -0.25, 0.25);
+    ctx.rotate(lean * 0.6);
+    ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineCap = "round"; ctx.lineJoin = "round";
+    // legs
+    ctx.lineWidth = 0.08;
+    ctx.beginPath();
+    if (grounded && mode === "play") {
+      const r = Math.sin(sm.run);
+      ctx.moveTo(-0.1, -0.24); ctx.lineTo(-0.1 + r * 0.16, -0.02 - Math.max(0, -r) * 0.08);
+      ctx.moveTo(0.1, -0.24); ctx.lineTo(0.1 - r * 0.16, -0.02 - Math.max(0, r) * 0.08);
+    } else if (grounded) {
+      ctx.moveTo(-0.1, -0.24); ctx.lineTo(-0.12, -0.02); ctx.moveTo(0.1, -0.24); ctx.lineTo(0.12, -0.02);
+    } else {
+      ctx.moveTo(-0.1, -0.24); ctx.lineTo(-0.24, -0.1); ctx.moveTo(0.1, -0.24); ctx.lineTo(0.22, -0.12);
+    }
+    ctx.stroke();
+    // tail
+    const wag = Math.sin(time * (grounded ? 9 : 4)) * 0.08;
+    ctx.lineWidth = 0.1;
+    ctx.beginPath(); ctx.moveTo(-0.26, -0.4 + bob);
+    ctx.bezierCurveTo(-0.56, -0.38, -0.66, -0.6 + wag, -0.5, -0.8 + wag);
+    ctx.stroke();
+    // body and ears
+    ctx.beginPath(); ctx.ellipse(0, -0.44 + bob, 0.34, 0.29, 0, 0, TAU); ctx.fill();
+    const ear = Math.sin(time * 2.1) > 0.97 ? 0.08 : 0;
+    ctx.beginPath();
+    ctx.moveTo(-0.22, -0.6 + bob); ctx.lineTo(-0.3 - ear, -0.98 + bob); ctx.lineTo(-0.04, -0.69 + bob); ctx.closePath();
+    ctx.moveTo(0.05, -0.7 + bob); ctx.lineTo(0.2, -1.0 + bob); ctx.lineTo(0.27, -0.62 + bob); ctx.closePath();
+    ctx.fill();
+    // eyes: little holes the lamp shines through
+    const bl = sm.blink > 0 ? 0.15 : 1;
+    ctx.fillStyle = rgba(pal.glow, sm.fade);
+    ctx.beginPath();
+    ctx.ellipse(0.1, -0.48 + bob, 0.055, 0.08 * bl, 0, 0, TAU);
+    ctx.moveTo(0.29, -0.47 + bob);
+    ctx.ellipse(0.24, -0.47 + bob, 0.05, 0.075 * bl, 0, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawArc() {
+    if (mode !== "play" || !pal) return;
+    const r = predict(lamp, true, true);
+    const ok = !!r.land;
+    const col = ok ? pal.accent : [214, 48, 30];
+    const pts = r.pts;
+    for (let i = 0; i < pts.length; i += 2) {
+      const a = 0.85 - (i / pts.length) * 0.35;
+      ctx.fillStyle = rgba(col, a);
+      ctx.beginPath(); ctx.arc(pts[i], pts[i + 1], 0.055, 0, TAU); ctx.fill();
+    }
+    ctx.lineWidth = 0.06;
+    if (ok) {
+      const pulse = 0.18 + Math.sin(time * 8) * 0.04;
+      ctx.strokeStyle = rgba(col, 0.95);
+      ctx.beginPath(); ctx.ellipse(r.x, r.y, pulse * 1.6, pulse * 0.55, 0, 0, TAU); ctx.stroke();
+    } else {
+      const s = 0.2, x = r.x, y = Math.min(r.y, FLOOR) - 0.3;
+      ctx.strokeStyle = rgba(col, 0.95);
+      ctx.beginPath(); ctx.moveTo(x - s, y - s); ctx.lineTo(x + s, y + s); ctx.moveTo(x + s, y - s); ctx.lineTo(x - s, y + s); ctx.stroke();
+    }
+  }
+
+  function drawParticles() {
+    for (const p of particles) {
+      const a = clamp(p.life / p.max, 0, 1);
+      ctx.fillStyle = p.kind === "spark" ? rgba(pal.accent, a) : rgba(pal.shade, a * 0.5);
+      ctx.beginPath(); ctx.arc(p.x, p.y, p.r * (p.kind === "puff" ? 1.6 - a * 0.6 : 1), 0, TAU); ctx.fill();
+    }
+  }
+
+  function drawPopups() {
+    screenTransform();
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    for (const p of popups) {
+      const a = clamp(p.life / p.max * 1.5, 0, 1);
+      const size = Math.max(14, S * (p.big ? 0.42 : 0.32));
+      ctx.font = `800 ${size}px ${FONT}`;
+      ctx.fillStyle = rgba(pal.shade, a);
+      ctx.fillText(p.text, toSX(p.x), toSY(p.y));
+    }
+  }
+
+  function drawFootlights() {
+    screenTransform();
+    const fy = toSY(FLOOR);
+    // the light washes out shadows near the stage edge
+    const wash = ctx.createLinearGradient(0, fy - 2.4 * S, 0, fy);
+    wash.addColorStop(0, "rgba(255,236,190,0)");
+    wash.addColorStop(0.7, "rgba(255,232,180,0.35)");
+    wash.addColorStop(1, "rgba(255,245,220,0.9)");
+    ctx.fillStyle = wash;
+    ctx.fillRect(0, fy - 2.4 * S, W, 2.4 * S);
+    // stage lip
+    const lip = ctx.createLinearGradient(0, fy, 0, H);
+    lip.addColorStop(0, "#3a2219"); lip.addColorStop(0.12, "#24140f"); lip.addColorStop(1, "#0e0806");
+    ctx.fillStyle = lip;
+    ctx.fillRect(0, fy, W, H - fy);
+    ctx.fillStyle = "rgba(255,220,160,0.25)";
+    ctx.fillRect(0, fy, W, Math.max(1, S * 0.04));
+    drawAudience(fy);
+    // bulbs
+    const n = Math.max(5, Math.round(W / 70));
+    const br = Math.max(4, S * 0.13);
+    for (let i = 0; i < n; i++) {
+      const x = (i + 0.5) * W / n, y = fy + S * 0.28;
+      const flick = 0.85 + 0.15 * Math.sin(time * 7 + i * 2.3) * Math.sin(time * 3.1 + i);
+      const g = ctx.createRadialGradient(x, y, 0, x, y, br * 5);
+      g.addColorStop(0, `rgba(255,240,200,${0.55 * flick})`); g.addColorStop(1, "rgba(255,200,120,0)");
+      ctx.fillStyle = g; ctx.fillRect(x - br * 5, y - br * 5, br * 10, br * 10);
+      ctx.fillStyle = `rgba(255,250,232,${flick})`;
+      ctx.beginPath(); ctx.ellipse(x, y, br, br * 0.7, 0, Math.PI, 0); ctx.fill();
+      ctx.fillStyle = "#1a0f0b"; ctx.fillRect(x - br * 1.4, y, br * 2.8, br * 0.6);
+    }
+  }
+
+  // On tall screens there's room below the stage for the audience.
+  function drawAudience(fy) {
+    const room = H - fy;
+    const hr = clamp(S * 0.34, 12, 30);
+    if (room < hr * 4) return;
+    const rows = Math.min(3, Math.floor((room - hr * 1.5) / (hr * 2.6)));
+    for (let r = rows - 1; r >= 0; r--) {
+      const y = H - hr * 0.6 - r * hr * 2.6;
+      const sp = hr * 2.7;
+      const n = Math.ceil(W / sp) + 1;
+      const shade = 10 + r * 6;
+      ctx.fillStyle = `rgb(${shade + 8},${shade},${shade - 2})`;
+      for (let i = 0; i < n; i++) {
+        const k = (i * 73 + r * 31) % 17;
+        const x = (i + (r % 2) * 0.5) * sp + (k - 8) * hr * 0.05;
+        const s = hr * (0.85 + (k % 5) * 0.06);
+        const bob = (k % 4 === 0 && mode === "play") ? Math.abs(Math.sin(time * 4 + i)) * hr * 0.15 : 0;
+        ctx.beginPath();
+        ctx.ellipse(x, y - s * 1.5 - bob, s * 0.62, s * 0.72, 0, 0, TAU);
+        ctx.moveTo(x - s * 1.25, y + s);
+        ctx.quadraticCurveTo(x - s * 1.2, y - s * 0.6 - bob, x, y - s * 0.7 - bob);
+        ctx.quadraticCurveTo(x + s * 1.2, y - s * 0.6 - bob, x + s * 1.25, y + s);
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+  }
+
+  function drawCurtain() {
+    screenTransform();
+    const cy = curtainY;
+    const swag = Math.max(14, Math.min(26, W / 30));
+    const g = ctx.createLinearGradient(0, 0, 0, cy);
+    g.addColorStop(0, "#3a0d15"); g.addColorStop(1, "#6e1a26");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(0, 0); ctx.lineTo(W, 0); ctx.lineTo(W, cy);
+    const n = Math.ceil(W / (swag * 2.2));
+    const sw = W / n;
+    for (let i = n - 1; i >= 0; i--) {
+      const x1 = i * sw;
+      ctx.quadraticCurveTo(x1 + sw / 2, cy + swag * 1.1, x1, cy);
+    }
+    ctx.closePath();
+    ctx.fill();
+    // folds
+    for (let i = 0; i < n; i++) {
+      const x = i * sw;
+      const fg = ctx.createLinearGradient(x, 0, x + sw, 0);
+      fg.addColorStop(0, "rgba(0,0,0,0.28)"); fg.addColorStop(0.45, "rgba(255,120,120,0.08)"); fg.addColorStop(1, "rgba(0,0,0,0.28)");
+      ctx.fillStyle = fg;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + sw, 0); ctx.lineTo(x + sw, cy); ctx.quadraticCurveTo(x + sw / 2, cy + swag * 1.1, x, cy); ctx.closePath(); ctx.fill();
+    }
+    // gold trim
+    ctx.strokeStyle = "#d4a24c"; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) { const x = i * sw; ctx.moveTo(x, cy); ctx.quadraticCurveTo(x + sw / 2, cy + swag * 1.1, x + sw, cy); }
+    ctx.stroke();
+    ctx.fillStyle = "#d4a24c";
+    for (let i = 0; i < n; i++) { const x = i * sw + sw / 2; ctx.beginPath(); ctx.arc(x, cy + swag * 0.55 + 4, 2.6, 0, TAU); ctx.fill(); }
+    return cy;
+  }
+
+  function drawLamp() {
+    screenTransform();
+    const [lx, ly] = lampScreen();
+    const r = clamp(Math.min(W, H) * 0.018, 7, 13);
+    // cord from the flies
+    ctx.strokeStyle = "rgba(30,18,14,0.55)"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(lx + (lx - W / 2) * 0.05, 0); ctx.lineTo(lx, ly - r * 1.6); ctx.stroke();
+    ctx.fillStyle = "rgba(40,26,20,0.9)";
+    ctx.fillRect(lx - r * 0.55, ly - r * 1.7, r * 1.1, r * 0.8);
+    ctx.fillStyle = "rgba(255,255,250,0.95)";
+    ctx.strokeStyle = "rgba(120,80,40,0.55)"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(lx, ly, r, 0, TAU); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "rgba(255,190,90,0.9)";
+    ctx.beginPath(); ctx.arc(lx, ly + r * 0.15, r * 0.35, 0, TAU); ctx.fill();
+    if (inputKind === "touch" && mode === "play") {
+      ctx.strokeStyle = rgba(pal.shade, 0.35); ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(lx, ly, r * 2.4, 0, TAU); ctx.stroke();
+    }
+  }
+
+  function text(str, x, y, size, color, weight = 800, align = "center", maxW = W * 0.94) {
+    ctx.font = `${weight} ${size}px ${FONT}`;
+    ctx.textAlign = align; ctx.textBaseline = "middle";
+    ctx.fillStyle = color;
+    ctx.fillText(str, x, y, maxW);
+  }
+
+  function drawButton(b, icon) {
+    ctx.fillStyle = "rgba(20,8,10,0.45)";
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, TAU); ctx.fill();
+    ctx.strokeStyle = "#d4a24c"; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = "#f6e6c8"; ctx.strokeStyle = "#f6e6c8"; ctx.lineWidth = 2; ctx.lineCap = "round";
+    const s = b.r * 0.42;
+    if (icon === "pause") {
+      ctx.fillRect(b.x - s * 0.75, b.y - s, s * 0.5, s * 2); ctx.fillRect(b.x + s * 0.25, b.y - s, s * 0.5, s * 2);
+    } else if (icon === "play") {
+      ctx.beginPath(); ctx.moveTo(b.x - s * 0.6, b.y - s); ctx.lineTo(b.x + s, b.y); ctx.lineTo(b.x - s * 0.6, b.y + s); ctx.closePath(); ctx.fill();
+    } else {
+      ctx.beginPath(); ctx.moveTo(b.x - s, b.y - s * 0.4); ctx.lineTo(b.x - s * 0.4, b.y - s * 0.4); ctx.lineTo(b.x + s * 0.2, b.y - s);
+      ctx.lineTo(b.x + s * 0.2, b.y + s); ctx.lineTo(b.x - s * 0.4, b.y + s * 0.4); ctx.lineTo(b.x - s, b.y + s * 0.4); ctx.closePath(); ctx.fill();
+      ctx.beginPath();
+      if (audio.muted) { ctx.moveTo(b.x + s * 0.5, b.y - s * 0.5); ctx.lineTo(b.x + s * 1.2, b.y + s * 0.5); ctx.moveTo(b.x + s * 1.2, b.y - s * 0.5); ctx.lineTo(b.x + s * 0.5, b.y + s * 0.5); }
+      else { ctx.arc(b.x + s * 0.3, b.y, s * 0.6, -0.9, 0.9); ctx.moveTo(b.x + s * 0.3 + Math.cos(-0.9) * s * 1.05, b.y + Math.sin(-0.9) * s * 1.05); ctx.arc(b.x + s * 0.3, b.y, s * 1.05, -0.9, 0.9); }
+      ctx.stroke();
+    }
+  }
+
+  function drawHUD(curtainY) {
+    screenTransform();
+    const r = clamp(Math.min(W, H) * 0.045, 17, 23);
+    const by = Math.min(curtainY - r - 4, 12 + r);
+    buttons.mute = { x: W - 12 - r, y: by, r, on: !THUMB };
+    buttons.pause = { x: W - 12 - r * 3 - 10, y: by, r, on: mode === "play" || mode === "paused" };
+    if (buttons.mute.on) drawButton(buttons.mute, "sound");
+    if (buttons.pause.on) drawButton(buttons.pause, mode === "paused" ? "play" : "pause");
+    if (mode === "play" || mode === "paused") {
+      const fs = clamp(Math.min(W, H) * 0.06, 20, 34);
+      text(String(score), 16, by, fs, "#f6e6c8", 800, "left");
+      ctx.font = `800 ${fs}px ${FONT}`;
+      const sw = ctx.measureText(String(score)).width;
+      const small = Math.round(fs * 0.5);
+      text(`${Math.floor(dist)} m · ${mothCount} moth${mothCount === 1 ? "" : "s"}`, 16 + sw + 12, by + fs * 0.08, small, "rgba(246,230,200,0.75)", 500, "left");
+    }
+  }
+
+  function card(cx, cy, w, h) {
+    ctx.strokeStyle = rgba(pal.shade, 0.4); ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(cx - w * 0.3, cy - h / 2); ctx.lineTo(cx - w * 0.3, 0); ctx.moveTo(cx + w * 0.3, cy - h / 2); ctx.lineTo(cx + w * 0.3, 0); ctx.stroke();
+    ctx.fillStyle = rgba(pal.shade, 0.9);
+    ctx.shadowColor = rgba(pal.shade, 0.5); ctx.shadowBlur = 24 * dpr;
+    ctx.beginPath(); rbox(ctx, cx - w / 2, cy - h / 2, w, h, 16); ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(212,162,76,0.6)"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); rbox(ctx, cx - w / 2 + 6, cy - h / 2 + 6, w - 12, h - 12, 12); ctx.stroke();
+  }
+
+  function promptText(action) {
+    return (inputKind === "touch" ? "Tap" : inputKind === "keys" ? "Press Space" : "Click") + " to " + action;
+  }
+
+  function drawTitle(baseY, fs) {
+    screenTransform();
+    const letters = "LAMPSHADE";
+    ctx.font = `800 ${fs}px ${FONT}`;
+    ctx.textBaseline = "alphabetic"; ctx.textAlign = "left";
+    const widths = [...letters].map(ch => ctx.measureText(ch).width);
+    const total = widths.reduce((a, b) => a + b, 0) + fs * 0.04 * (letters.length - 1);
+    let x = W / 2 - total / 2;
+    for (let i = 0; i < letters.length; i++) {
+      const z = 0.12 + 0.75 * (((i * 7) % 9) / 8);
+      const sway = Math.sin(time * 1.3 + i * 0.9) * fs * 0.02;
+      const ox = -K * z * lamp.x * S * 0.55 + sway, oyy = -K * z * lamp.y * S * 0.45 + Math.sin(time * 1.7 + i) * fs * 0.03;
+      const a = clamp(0.95 - 0.45 * z, 0.4, 0.95);
+      const col = rgba(pal.shade, a);
+      const lx = x + ox, ly = baseY + oyy - (i % 2) * fs * 0.06;
+      ctx.strokeStyle = rgba(pal.shade, a * 0.5); ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(lx + widths[i] / 2, ly - fs * 0.72); ctx.lineTo(lx + widths[i] / 2 - ox * 0.3, 0); ctx.stroke();
+      ctx.fillStyle = col;
+      if (!lowQuality) { ctx.shadowColor = col; ctx.shadowBlur = (0.02 + 0.1 * z) * S * dpr; }
+      ctx.fillText(letters[i], lx, ly);
+      ctx.shadowBlur = 0;
+      x += widths[i] + fs * 0.04;
+    }
+  }
+
+  function drawMenu() {
+    // Fit the title block between the curtain and Smudge's ears.
+    const title0 = Math.min(W * 0.125, H * 0.15, 130), small0 = clamp(Math.min(W, H) * 0.038, 13, 22);
+    const top = curtainY + 10, bottom = toSY(6.0);
+    const blockH = title0 * 0.85 + small0 * 9.8;
+    const k = clamp((bottom - top) / blockH, 0.55, 1);
+    const fs = small0 * k;
+    const baseY = top + Math.max(0, (bottom - top - blockH * k) / 2) + title0 * k * 0.8;
+    drawTitle(baseY, title0 * k);
+    const cx = W / 2;
+    let y = baseY + fs * 1.6;
+    text("a shadow-puppet runner", cx, y, fs * 1.05, rgba(pal.shade, 0.85), 500);
+    if (THUMB) return;
+    y += fs * 2.1;
+    const lines = [
+      "Smudge can only stand on shadows.",
+      inputKind === "touch" ? "Drag to move the lamp. Every shadow moves with it." : "Move the lamp (mouse or arrow keys). Every shadow moves with it.",
+      "He runs and jumps on his own. Keep him off the footlights.",
+    ];
+    for (const l of lines) { text(l, cx, y, fs * 0.82, rgba(pal.shade, 0.8), 500); y += fs * 1.3; }
+    y += fs * 0.9;
+    const pulse = 0.65 + 0.35 * Math.sin(time * 4);
+    text(promptText("begin"), cx, y, fs * 1.15, rgba(pal.accent, pulse), 800);
+    if (best > 0) text(`Best ${best}  ·  furthest ${bestDist} m`, cx, y + fs * 1.6, fs * 0.75, rgba(pal.shade, 0.7), 500);
+  }
+
+  function drawBanner() {
+    if (!banner || mode !== "play") return;
+    screenTransform();
+    const t = banner.t;
+    const a = t < 0.5 ? t / 0.5 : t > 2.8 ? Math.max(0, 1 - (t - 2.8) / 0.8) : 1;
+    const fs = clamp(Math.min(W, H) * 0.08, 26, 64);
+    const cy = Math.max(H * 0.26, curtainY + fs * 1.6);
+    const drop = (1 - Math.min(1, t / 0.6)) * -40;
+    const z = 0.4;
+    const ox = -K * z * lamp.x * S * 0.4, oyy = -K * z * lamp.y * S * 0.3;
+    ctx.globalAlpha = a;
+    ctx.strokeStyle = rgba(pal.shade, 0.4); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(W / 2 + ox - fs * 2, cy + drop + oyy - fs); ctx.lineTo(W / 2 + ox * 0.6 - fs * 2, 0);
+    ctx.moveTo(W / 2 + ox + fs * 2, cy + drop + oyy - fs); ctx.lineTo(W / 2 + ox * 0.6 + fs * 2, 0); ctx.stroke();
+    text(banner.title, W / 2 + ox, cy + drop + oyy - fs * 0.55, fs * 0.42, rgba(pal.shade, 0.75), 500);
+    text(banner.name, W / 2 + ox, cy + drop + oyy + fs * 0.2, fs, rgba(pal.shade, 0.88), 800);
+    ctx.globalAlpha = 1;
+  }
+
+  function drawHint() {
+    if (!hint || mode !== "play") return;
+    screenTransform();
+    const a = Math.min(1, hint.t * 3) * (hint.until ? clamp((hint.until - hint.t) * 2, 0, 1) : 1);
+    const fs = clamp(Math.min(W, H) * 0.042, 15, 24);
+    const y = Math.max(toSY(1.6), curtainY + fs * 2.2);
+    const msg = typeof hint.text === "function" ? hint.text() : hint.text;
+    ctx.font = `800 ${fs}px ${FONT}`;
+    const w = Math.min(ctx.measureText(msg).width + fs * 2, W * 0.96);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = rgba(pal.shade, 0.85);
+    ctx.beginPath(); rbox(ctx, W / 2 - w / 2, y - fs * 1.1, w, fs * 2.2, fs * 1.1); ctx.fill();
+    text(msg, W / 2, y, fs, rgba(pal.glow, 1), 800, "center", w - fs);
+    if (hint.id === "lamp") { // a little arrow pointing at the bulb
+      const [lx, ly] = lampScreen();
+      const bob = Math.sin(time * 6) * 5;
+      ctx.strokeStyle = rgba(pal.shade, 0.8); ctx.lineWidth = 3; ctx.lineCap = "round";
+      ctx.beginPath(); ctx.moveTo(lx + 34 + bob, ly + 34 + bob); ctx.lineTo(lx + 20 + bob, ly + 20 + bob);
+      ctx.moveTo(lx + 20 + bob, ly + 31 + bob); ctx.lineTo(lx + 20 + bob, ly + 20 + bob); ctx.lineTo(lx + 31 + bob, ly + 20 + bob); ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawOffscreenMarker() {
+    if (mode !== "play" || toSY(sm.y - 0.8) > curtainY) return;
+    screenTransform();
+    const x = toSX(sm.x), y = curtainY + 26;
+    ctx.fillStyle = rgba(pal.shade, 0.85);
+    ctx.beginPath(); ctx.moveTo(x, y - 10); ctx.lineTo(x + 9, y + 6); ctx.lineTo(x - 9, y + 6); ctx.closePath(); ctx.fill();
+  }
+
+  function drawDeadCard() {
+    if (mode !== "dead" || deadTime < 0.6) return;
+    screenTransform();
+    const a = Math.min(1, (deadTime - 0.6) * 3);
+    ctx.globalAlpha = a;
+    const fs = clamp(Math.min(W, H) * 0.04, 14, 22);
+    const w = Math.min(W * 0.9, 440), h = fs * 13;
+    const cy = H / 2 + (1 - a) * 20;
+    card(W / 2, cy, w, h);
+    const cream = "rgba(246,236,214,1)";
+    let y = cy - h / 2 + fs * 2;
+    text(deathLine, W / 2, y, fs, rgba(pal.glow, 0.8), 500);
+    y += fs * 2.6;
+    text(String(score), W / 2, y, fs * 3.2, cream, 800);
+    y += fs * 2.3;
+    text(newBest ? "New best!" : `Best ${best}`, W / 2, y, fs * 0.95, newBest ? rgba(mixRGB(pal.accent, [255, 255, 255], 0.35)) : "rgba(246,236,214,0.7)", 800);
+    y += fs * 1.8;
+    const ai = actIndexAt(Math.max(0, sm.x));
+    text(`${Math.floor(dist)} m  ·  ${mothCount} moths  ·  ${bonus - mothCount * 5} style`, W / 2, y, fs * 0.8, "rgba(246,236,214,0.75)", 500);
+    y += fs * 1.4;
+    text(`Reached ${actTitle(ai)}: ${actOf(ai).name}`, W / 2, y, fs * 0.8, "rgba(246,236,214,0.75)", 500);
+    y += fs * 2;
+    if (deadTime > 0.9) text(promptText("play again"), W / 2, y, fs * 1.05, `rgba(255,214,150,${0.75 + 0.25 * Math.sin(time * 4)})`, 800);
+    ctx.globalAlpha = 1;
+  }
+
+  function drawPaused() {
+    if (mode !== "paused") return;
+    screenTransform();
+    ctx.fillStyle = rgba(pal.edge, 0.35); ctx.fillRect(0, 0, W, H);
+    const fs = clamp(Math.min(W, H) * 0.045, 15, 24);
+    card(W / 2, H / 2, Math.min(W * 0.8, 360), fs * 7);
+    text("Intermission", W / 2, H / 2 - fs * 1.2, fs * 1.6, "rgba(246,236,214,1)", 800);
+    text(promptText("continue"), W / 2, H / 2 + fs * 1.3, fs, "rgba(246,236,214,0.75)", 500);
+  }
+
+  function render() {
+    computePalette();
+    drawWall();
+    drawWallpaper();
+    worldTransform();
+    for (const o of objects) if (o.deco) drawShadowObj(o);
+    const sorted = objects.filter(o => !o.deco).sort((a, b) => b.z - a.z);
+    for (const o of sorted) drawShadowObj(o);
+    ctx.shadowBlur = 0;
+    for (const m of moths) if (!m.got) drawMoth(m);
+    drawArc();
+    drawParticles();
+    drawSmudge();
+    drawPopups();
+    drawFootlights();
+    drawLamp();
+    const curtainY = drawCurtain();
+    if (mode === "menu") drawMenu();
+    drawBanner();
+    drawHint();
+    drawOffscreenMarker();
+    drawHUD(curtainY);
+    drawDeadCard();
+    drawPaused();
+  }
+
+  // ===================================================================================
+  // Main loop
+  // ===================================================================================
+  let last = performance.now(), slowFrames = 0, frameCount = 0, frozen = false;
+  function frame(now) {
+    const raw = (now - last) / 1000;
+    last = now;
+    const dt = Math.min(raw, 1 / 30);
+    if (mode !== "paused" && !frozen) {
+      const n = dt > 1 / 70 ? 2 : 1;
+      for (let i = 0; i < n; i++) step(dt / n);
+    }
+    audio.update();
+    render();
+    // If the device struggles, drop the blur and render at a lower resolution.
+    frameCount++;
+    if (!lowQuality && frameCount > 120 && raw > 0.026 && raw < 0.2) {
+      if (++slowFrames > 90) { lowQuality = true; resize(); }
+    } else if (slowFrames > 0 && raw < 0.02) slowFrames--;
+    requestAnimationFrame(frame);
+  }
+
+  window.addEventListener("resize", resize);
+  resize();
+  makePaper();
+  resetWorld(THUMB ? 7 : (Math.random() * 1e9) | 0);
+  if (THUMB) { lampTarget.x = lamp.x = -0.3; lampTarget.y = lamp.y = -0.12; time = 2; }
+  if (AUTOPILOT) {
+    // read-only peek for playtesting
+    const state = () => ({ mode, dist: Math.floor(dist), score, act: curAct, x: sm.x, y: sm.y, moths: mothCount, bonus, genX: gen.x, types: objects.map(o => o.type + '@' + o.x.toFixed(0)).join(' ') });
+    window.lampshadeTest = {
+      state,
+      freeze(on) { frozen = on; render(); },
+      // play one whole bot game in fast-forward and report how it ended
+      trial(seed, maxSeconds = 400, reaction = 0.1) {
+        bot.reaction = reaction;
+        resetWorld(seed); startGame(); bot.stuck = [];
+        let t = 0;
+        while (mode === "play" && t < maxSeconds) { step(1 / 60); t += 1 / 60; }
+        render();
+        const r = state(); r.seconds = Math.round(t); r.deathAt = { x: +sm.x.toFixed(1), y: +sm.y.toFixed(1) }; r.stuck = bot.stuck.slice(0, 3);
+        return r;
+      },
+    };
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

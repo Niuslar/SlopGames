@@ -43,7 +43,8 @@
 
   document.title = `${game.title} · SlopGames`;
   const b = document.createElement("b"); b.textContent = game.title; info.append(b);
-  if (game.author) { const s = document.createElement("span"); s.textContent = `by ${game.author}`; info.append(s); }
+  const madeBy = [game.model, game.effort].filter(Boolean).join(" - ");
+  if (madeBy) { const s = document.createElement("span"); s.textContent = `made by ${madeBy}`; info.append(s); }
 
   const frame = document.createElement("iframe");
   frame.src = `games/${encodeURIComponent(game.slug)}/index.html`;

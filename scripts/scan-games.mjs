@@ -55,10 +55,19 @@ const walk = dir => fs.readdirSync(dir, { withFileTypes: true })
   .flatMap(d => d.isDirectory() ? walk(path.join(dir, d.name)) : [path.join(dir, d.name)]);
 
 // 1. Which files to scan: the ones this PR adds or changes, or every game when run without a base
+// (skipping files git ignores, such as old games kept locally, which never reach the site)
 const changed = base
   ? execFileSync("git", ["diff", "--name-only", "--diff-filter=ACMR", `${base}...HEAD`], { encoding: "utf8" })
       .split("\n").filter(Boolean)
-  : walk("games");
+  : withoutIgnored(walk("games"));
+
+function withoutIgnored(files) {
+  let out = "";
+  try { out = execFileSync("git", ["check-ignore", ...files], { encoding: "utf8" }); }
+  catch (e) { /* status 1 means nothing is ignored; if git is missing, scan everything */ }
+  const ignored = new Set(out.split("\n").filter(Boolean));
+  return files.filter(f => !ignored.has(f));
+}
 
 // Changes to the site itself aren't scanned, but they deserve a careful human review
 for (const f of changed)

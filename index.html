@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SlopGames</title>
-<meta name="description" content="A free, open-source arcade of vibe-coded, single-file HTML games.">
+<meta name="description" content="One prompt, many AI models: an open arcade of browser games, each made by a different model from the same prompt.">
 <style>
   :root{
     --bg:#f6f4ef;--surface:#ffffff;--ink:#1b1a17;--muted:#6b675e;--line:#e3dfd5;
@@ -50,6 +50,7 @@
   .desc{color:var(--muted);font-size:14px;margin:0;flex:1}
   .meta{display:flex;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin-top:6px}
   .meta span{background:var(--chip);padding:2px 8px;border-radius:6px}
+  .model{align-self:flex-start;font-size:13px;font-weight:700;color:var(--accent);margin:0}
   .empty{color:var(--muted);text-align:center;padding:60px 0}
   footer{color:var(--muted);font-size:14px;padding:48px 0 32px;text-align:center}
   footer button{font:inherit;color:inherit;background:none;border:0;padding:0;text-decoration:underline;cursor:pointer}
@@ -70,43 +71,45 @@
 <div class="wrap">
   <header>
     <div class="brand"><h1>Slop<span>Games</span></h1></div>
-    <p class="tag">An open arcade of vibe-coded browser games. Every game is one HTML file. You don't install anything, you just play.</p>
+    <p class="tag">One prompt, many AI models. Every game here was made by a model given the same prompt, with no code written by a person. Play them side by side and judge for yourself.</p>
     <div class="bar">
-      <input class="search" id="q" type="search" placeholder="Search games, authors, tags…" aria-label="Search games">
+      <input class="search" id="q" type="search" placeholder="Search games, models, tags…" aria-label="Search games">
       <select id="sort" aria-label="Sort">
         <option value="new">Newest</option>
         <option value="az">A–Z</option>
+        <option value="model">Model</option>
       </select>
       <button class="btn primary" id="random" type="button">🎲 Random</button>
-      <button class="btn" id="contribute" type="button">＋ Add your game</button>
+      <button class="btn" id="contribute" type="button">＋ Test a model</button>
     </div>
-    <div class="chips" id="chips"></div>
+    <div class="chips" id="chips" aria-label="Filter by model"></div>
   </header>
 
   <main>
     <div class="grid" id="grid"></div>
-    <p class="empty" id="empty" hidden>No games match that. Try another search.</p>
+    <p class="empty" id="empty" hidden>No games match that. Try another search or model.</p>
   </main>
 
   <footer>
-    <span id="count"></span> · Made by its players · <button type="button" id="contribute2">Add your game</button>
+    <span id="count"></span> · Same prompt for every model · <button type="button" id="contribute2">Test a model</button>
   </footer>
 </div>
 
 <dialog id="contrib" aria-labelledby="contrib-title">
   <div class="dlg">
     <button class="x" type="button" data-close aria-label="Close">×</button>
-    <h2 id="contrib-title">Add your game</h2>
-    <p>Made a small game with AI? Add it to the arcade with one pull request.</p>
+    <h2 id="contrib-title">Test a model</h2>
+    <p>Give a model the standard prompt and add the game it makes. Every model gets the same prompt, so the games can be compared.</p>
     <ol>
-      <li>Fork the repo and put your game in <code>games/your-slug/index.html</code>.</li>
-      <li>Add an entry for it to <code>games.js</code>.</li>
-      <li>Open a PR titled <code>Add game: Your Title</code>.</li>
+      <li>Fork the repo and make a fresh branch off <code>main</code>.</li>
+      <li>Start a new session with the model and paste the prompt from <code>PROMPT.md</code>, unchanged.</li>
+      <li>Check its <code>games.js</code> entry names the model, version and effort, e.g. <code>Opus 5.5 - High</code>.</li>
+      <li>Open a PR titled <code>Add game: Title (Model)</code>.</li>
     </ol>
-    <p>Your game should run in the browser with no build step, load nothing from other sites (no trackers, ads or remote APIs), stay under 5&nbsp;MB, be safe for everyone, and be your own idea, not a clone. Automatic checks run on every PR.</p>
+    <p>The game must run in the browser with no build step, load nothing from other sites, stay under 5&nbsp;MB, be safe for everyone, and be original. Automatic checks run on every PR.</p>
     <div class="actions">
       <button class="btn" type="button" data-close>Close</button>
-      <a class="btn primary" href="https://github.com/Niuslar/SlopGames#adding-a-game" target="_blank" rel="noopener">Read the guide on GitHub ↗</a>
+      <a class="btn primary" href="https://github.com/Niuslar/SlopGames/blob/main/PROMPT.md" target="_blank" rel="noopener">Get the prompt ↗</a>
     </div>
   </div>
 </dialog>
@@ -125,22 +128,26 @@
   const cover = g => { const h = hue(g.slug); return `linear-gradient(135deg,hsl(${h} 70% 52%),hsl(${(h + 50) % 360} 75% 38%))`; };
   const isNew = g => g.added && (Date.now() - new Date(g.added)) / 864e5 < NEW_DAYS;
 
-  let tag = "", query = "";
-  const tags = [...new Set(games.flatMap(g => g.tags || []))].sort();
+  // "Opus 5.5 - High": the model and version, plus the reasoning effort when there is one
+  const modelLabel = g => [g.model, g.effort].filter(Boolean).join(" - ");
+
+  let model = "", query = "";
+  const models = [...new Set(games.map(g => g.model).filter(Boolean))].sort();
 
   function renderChips() {
-    $("chips").innerHTML = ["", ...tags].map(t =>
-      `<button class="chip" type="button" data-tag="${esc(t)}" aria-pressed="${t === tag}">${t ? esc(t) : "All"}</button>`).join("");
+    $("chips").innerHTML = ["", ...models].map(m =>
+      `<button class="chip" type="button" data-model="${esc(m)}" aria-pressed="${m === model}">${m ? esc(m) : "All models"}</button>`).join("");
   }
 
   function visible() {
     const q = query.trim().toLowerCase();
     const list = games.filter(g =>
-      (!tag || (g.tags || []).includes(tag)) &&
-      (!q || [g.title, g.description, g.author, g.madeWith, ...(g.tags || [])].join(" ").toLowerCase().includes(q)));
-    return $("sort").value === "az"
-      ? list.sort((a, b) => a.title.localeCompare(b.title))
-      : list.sort((a, b) => String(b.added || "").localeCompare(String(a.added || "")));
+      (!model || g.model === model) &&
+      (!q || [g.title, g.description, modelLabel(g), g.tool, ...(g.tags || [])].join(" ").toLowerCase().includes(q)));
+    const sort = $("sort").value;
+    if (sort === "az") return list.sort((a, b) => a.title.localeCompare(b.title));
+    if (sort === "model") return list.sort((a, b) => modelLabel(a).localeCompare(modelLabel(b)) || a.title.localeCompare(b.title));
+    return list.sort((a, b) => String(b.added || "").localeCompare(String(a.added || "")));
   }
 
   function render() {
@@ -152,22 +159,23 @@
           ${isNew(g) ? `<span class="new">NEW</span>` : ""}
         </div>
         <div class="body">
+          <p class="model">${esc(modelLabel(g) || "Unknown model")}</p>
           <h2 class="title">${esc(g.title)}</h2>
           <p class="desc">${esc(g.description)}</p>
           <div class="meta">
-            ${g.author ? `<span>by ${esc(g.author)}</span>` : ""}
-            ${g.madeWith ? `<span>made with ${esc(g.madeWith)}</span>` : ""}
+            ${g.tool ? `<span>${esc(g.tool)}</span>` : ""}
+            ${(g.tags || []).map(t => `<span>${esc(t)}</span>`).join("")}
             ${g.controls ? `<span>${esc(g.controls)}</span>` : ""}
           </div>
         </div>
       </a>`).join("");
     $("empty").hidden = list.length > 0;
-    $("count").textContent = `${games.length} game${games.length === 1 ? "" : "s"}`;
+    $("count").textContent = `${games.length} game${games.length === 1 ? "" : "s"} by ${models.length} model${models.length === 1 ? "" : "s"}`;
   }
 
   $("chips").addEventListener("click", e => {
     const b = e.target.closest(".chip"); if (!b) return;
-    tag = b.dataset.tag; renderChips(); render();
+    model = b.dataset.model; renderChips(); render();
   });
   $("q").addEventListener("input", e => { query = e.target.value; render(); });
   $("sort").addEventListener("change", render);
