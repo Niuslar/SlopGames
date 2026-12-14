@@ -3,6 +3,18 @@
 // See README.md for the full guide.
 window.SLOP_GAMES = [
   {
+    slug: "switchback",
+    title: "Switchback",
+    description: "Pick a car, jump traffic and time your turbo through tight gaps. Beat three mountain passes or chase a high score in Endless.",
+    author: "SlopGames",
+    authorUrl: "",
+    madeWith: "Codex",
+    tags: ["racing", "arcade", "mobile"],
+    controls: "Left/right to steer or pick a car, up/down to change mode, Space for turbo. P pauses, R restarts, M toggles sound. Touch supported.",
+    added: "2026-12-14",
+    thumbnail: "games/switchback/thumb.png"
+  },
+  {
     slug: "moonbreach",               // folder name under games/ (lowercase, dashes)
     title: "Moonbreach",
     description: "You're a narwhal with two minutes and one goal: the moon. Burst out of the sea, chain flips and twists, and sling off glowing lights to climb past the clouds.",
